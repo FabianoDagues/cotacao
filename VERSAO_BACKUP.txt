@@ -1,2 +1,2 @@
-Sistema de Cotação V7.16 — bip na leitura de código de barras pela câmera
-Base V7.15
+Sistema de Cotação V7.17 — importação C6 com processamento posterior
+Base V7.16
