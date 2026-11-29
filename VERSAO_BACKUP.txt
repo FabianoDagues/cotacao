@@ -1,2 +1,2 @@
-Sistema de Cotação V7.17 — importação C6 com processamento posterior
-Base V7.16
+Sistema de Cotação V7.18 — diagnóstico do importador PDF e períodos mensais C6
+Base V7.17

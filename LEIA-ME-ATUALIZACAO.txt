@@ -1,2 +1,1 @@
-V7.17: leia README_ATUALIZACAO_V7_17.md.
-Sobre V7.16, substitua os três arquivos app/ da atualização. Não recrie o banco.
+Leia README_ATUALIZACAO_V7_18.md. Atualize os três arquivos app preservando os caminhos.
