@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from openpyxl import load_workbook
 
 from .db import get_db, SessionLocal
-from .bank_pdf import read_pdf
+from .bank_pdf import read_pdf, PDF_IMPORT_VERSION
 from .closing import finance_lines, finance_pending
 from .models import (
     User,
@@ -1199,7 +1199,7 @@ def render_bank_import(request, db, user, message=None, error=None):
     account_profiles={a.id:BANK_PROFILE_LABELS.get(profile_from_bank_name(a.bank_name or a.name), "Genérico") for a in accounts}
     return templates.TemplateResponse(request,"bank_import.html",{
         "user":user,"accounts":accounts,"imports":imports,"rules":rules,"account_map":account_map,"group_map":group_map,
-        "account_profiles":account_profiles,"error":error,"message":message
+        "account_profiles":account_profiles,"error":error,"message":message,"pdf_import_version":PDF_IMPORT_VERSION
     },status_code=400 if error else 200, headers={"Cache-Control":"no-store"})
 
 
@@ -1374,7 +1374,9 @@ async def bank_import_submit(request:Request, account_id:int=Form(...), statemen
             n=sum(not duplicate for _,_,duplicate in plan)
             msg=f"Conferência sem gravação: {len(rows)} movimentos; {n} ainda não encontrados no sistema; {len(rows)-n} já importados."
             if pdf_info:
-                msg+=f" PDF {BANK_PROFILE_LABELS[file_profile]} validado; saldo inicial R$ {pdf_info['opening']:.2f}; saldo final R$ {pdf_info['closing']:.2f}."
+                msg+=f" PDF {BANK_PROFILE_LABELS[file_profile]}: totais conferidos; saldo inicial R$ {pdf_info['opening']:.2f}; último saldo contábil informado em {pdf_info['last']:%d/%m/%Y}: R$ {pdf_info['closing']:.2f}."
+                if pdf_info.get("pending_count"):
+                    msg+=f" {pdf_info['pending_count']} movimento(s) com processamento posterior ao período (até {pdf_info['pending_until']:%d/%m/%Y}); serão registrados na data da transação. Saldo calculado até {pdf_info['end']:%d/%m/%Y}: R$ {pdf_info['projected_closing']:.2f}, provisório, sem confirmação contábil do banco."
             db.rollback()
             return render_bank_import(request,db,user,message=msg+" Se estiver correto, selecione novamente o arquivo e clique em Importar.")
         groups_by_name={g.name:g for g in db.scalars(select(CashGroup)).all()}
@@ -1469,19 +1471,11 @@ async def bank_import_submit(request:Request, account_id:int=Form(...), statemen
             msg += f"; {matched_transfers} contrapartida(s) de transferência conciliada(s)"
         if linked:
             msg += f"; {linked} transferência(s) entre contas vinculada(s)"
+        if pdf_info and pdf_info.get("pending_count"):
+            msg+=f"; {pdf_info['pending_count']} movimento(s) do arquivo com processamento posterior ao período. Último saldo contábil informado: {pdf_info['last']:%d/%m/%Y}, R$ {pdf_info['closing']:.2f}. Saldo calculado até {pdf_info['end']:%d/%m/%Y}: R$ {pdf_info['projected_closing']:.2f} (provisório; confira após o processamento)."
         if pdf_info and difference:
             msg+="; atenção: saldo registrado difere do saldo do PDF. Confira o saldo inicial e lançamentos anteriores; nenhum ajuste artificial foi criado."
         return RedirectResponse("/admin/financeiro/importar?"+urlencode({"msg":msg}),303)
     except Exception as exc:
         db.rollback()
-        accounts=db.scalars(select(FinancialAccount).where(FinancialAccount.account_type=="bank").order_by(FinancialAccount.name)).all()
-        imports=db.scalars(select(BankStatementImport).order_by(BankStatementImport.imported_at.desc()).limit(20)).all()
-        rules=db.scalars(select(CashClassificationRule).where(CashClassificationRule.active.is_(True)).order_by(CashClassificationRule.updated_at.desc()).limit(100)).all()
-        groups=db.scalars(select(CashGroup)).all()
-        account_map={a.id:a for a in accounts}; group_map={g.id:g for g in groups}
-        account_profiles={a.id:BANK_PROFILE_LABELS.get(profile_from_bank_name(a.bank_name or a.name), "Genérico") for a in accounts}
-        return templates.TemplateResponse(request,"bank_import.html",{
-            "user":user,"accounts":accounts,"imports":imports,"rules":rules,"account_map":account_map,"group_map":group_map,
-            "account_profiles":account_profiles,"error":str(exc) if isinstance(exc,ValueError) else "Não foi possível concluir a importação. Nenhum lançamento foi gravado.","message":None
-        },status_code=400)
-
+        return render_bank_import(request,db,user,error=(str(exc) if isinstance(exc,ValueError) else "Não foi possível concluir a importação. Nenhum lançamento foi gravado.") + f" [Importador PDF V{PDF_IMPORT_VERSION}]")

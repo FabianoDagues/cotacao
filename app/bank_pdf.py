@@ -6,6 +6,7 @@ from decimal import Decimal
 from collections import defaultdict, Counter
 
 M = r'\d[\d.]*,\d{2}'
+PDF_IMPORT_VERSION = '7.18'
 
 def norm(s):
     return ' '.join(''.join(c for c in unicodedata.normalize('NFKD',s) if not unicodedata.combining(c)).lower().split())
@@ -16,12 +17,13 @@ def money(s):
 def full_date(s):
     return datetime.strptime(s, '%d/%m/%Y').date()
 
-def short_date(s,start,end):
-    for y in range(start.year-1,end.year+1):
+def short_date(s,start,end, *, label="Data", allow_previous=False):
+    lower=start-timedelta(days=1) if allow_previous else start
+    for y in range(lower.year,end.year+1):
         try: d=full_date(f'{s}/{y}')
         except ValueError: continue
-        if start-timedelta(days=1)<=d<=end: return d
-    raise ValueError('Data fora do período do extrato PDF.')
+        if lower<=d<=end: return d
+    raise ValueError(f'{label} {s} fora do intervalo permitido ({lower:%d/%m/%Y} a {end:%d/%m/%Y}). Importador PDF V{PDF_IMPORT_VERSION}.')
 
 def row(d,desc,amount,party=None,doc=None,tax=None):
     if not desc or not amount or len(desc)>255 or len(party or '')>180:
@@ -67,7 +69,7 @@ def sicoob(text):
         m=re.fullmatch(r'(\d{2}/\d{2})\s+(.+?)\s+('+M+r')([CD*])',s)
         if m:
             finish(); current=None
-            ds,desc,amt,sign=m.groups(); d=short_date(ds,start,end); val=money(amt)*(-1 if sign=='D' else 1); nd=norm(desc)
+            ds,desc,amt,sign=m.groups(); d=short_date(ds,start,end,label="Data Sicoob",allow_previous=True); val=money(amt)*(-1 if sign=='D' else 1); nd=norm(desc)
             if nd=='saldo anterior': opening=val
             elif nd.startswith('saldo bloq'): continue
             elif nd=='saldo do dia': balances[d]=val
@@ -80,24 +82,59 @@ def sicoob(text):
     return rows,a.group(1),verify(rows,balances,start,end,opening),start,end
 
 def c6(text):
-    p=re.search(r'\(\s*(\d{2}/\d{2}/\d{4})\s*-\s*(\d{2}/\d{2}/\d{4})\s*\)',text)
-    a=re.search(r'Conta:\s*([\d.\-]+)',text); totals=re.search(r'Entradas:\s*R\$\s*('+M+r').*?Saídas:\s*R\$\s*('+M+r')',text)
-    if not p or not a or not totals: raise ValueError('Cabeçalho/totais C6 incompletos.')
-    start,end=map(full_date,p.groups()); rows=[]; balances={}
+    # A primeira seção mensal não representa necessariamente o período inteiro.
+    section_pattern=r'\(\s*(\d{2}/\d{2}/\d{4})\s*-\s*(\d{2}/\d{2}/\d{4})\s*\)\s*Entradas:\s*R\$\s*('+M+r')[^\n]*?Saídas:\s*R\$\s*('+M+r')'
+    sections=list(re.finditer(section_pattern,text))
+    a=re.search(r'Conta:\s*([\d.\-]+)',text)
+    if not sections or not a: raise ValueError('Cabeçalho/totais C6 incompletos.')
+    ranges=[(full_date(m[1]),full_date(m[2]),money(m[3]),money(m[4])) for m in sections]
+    if any(lo>hi for lo,hi,_,_ in ranges) or any(ranges[i][0]<=ranges[i-1][1] for i in range(1,len(ranges))):
+        raise ValueError('Períodos mensais C6 sobrepostos ou inválidos.')
+    start,end=ranges[0][0],ranges[-1][1]
+    header=re.search(r'Período da Exportação[^\n]*\n\s*(\d{2}/\d{2}/\d{4})\s+a\s+(\d{2}/\d{2}/\d{4})',text,re.I)
+    if header and (full_date(header[1]),full_date(header[2]))!=(start,end):
+        raise ValueError('Período geral C6 não confere com as seções mensais. Confira se todas as páginas foram exportadas.')
+    rows=[]; balances={}; active_section=None; section_rows=defaultdict(list)
     for line in text.splitlines():
         s=line.strip()
+        heading=re.search(section_pattern,s)
+        if heading:
+            active_section=(full_date(heading[1]),full_date(heading[2]))
+            continue
         m=re.fullmatch(r'(\d{2}/\d{2})\s+(\d{2}/\d{2})\s+(Entrada PIX|Entradas|Saída PIX|Saídas|Devolução PIX|Pagamento(?: de boleto)?)\s+(.+?)\s+(-?R\$\s*-?'+M+r')',s,re.I)
         if m:
-            ds,accounting,kind,desc,amt=m.groups(); val=money(amt); d=short_date(ds,start,end)
-            accounting_date=short_date(accounting,start,end)
+            ds,accounting,kind,desc,amt=m.groups(); val=money(amt)
+            if active_section is None: raise ValueError('Lançamento C6 sem seção mensal identificada.')
+            d=short_date(ds,*active_section,label="Data da transação C6")
+            # O período exportado é o da transação; o processamento pode cair
+            # no próximo dia útil (inclusive em outro mês/ano).
+            accounting_date=short_date(accounting,d,d+timedelta(days=7),label=f"Data de processamento C6 (transação {d:%d/%m/%Y})")
+            if not d<=accounting_date<=d+timedelta(days=7):
+                raise ValueError(f'Data de processamento C6 incompatível com a transação de {d:%d/%m/%Y}.')
             if (norm(kind).startswith('entrada') and val<0) or (norm(kind).startswith('saida') and val>0): raise ValueError('Sinal C6 não confere.')
-            item=row(d,desc,val); item['accounting_date']=accounting_date; rows.append(item)
+            item=row(d,desc,val); item['accounting_date']=accounting_date; rows.append(item); section_rows[active_section].append(item)
         elif re.match(r'^\d{2}/\d{2}\s',s): raise ValueError('Linha C6 não reconhecida. Use XLS/XLSX.')
         else:
             b=re.fullmatch(r'Saldo(?: contábil)? do dia\s+(\d{2}/\d{2}/\d{2,4})\s+(-?R\$\s*-?'+M+r')',s,re.I)
             if b: balances[datetime.strptime(b[1],'%d/%m/%y' if len(b[1])==8 else '%d/%m/%Y').date()]=money(b[2])
-    if sum(r['signed_amount'] for r in rows if r['signed_amount']>0)!=money(totals[1]) or -sum(r['signed_amount'] for r in rows if r['signed_amount']<0)!=money(totals[2]): raise ValueError('Entradas/saídas C6 não conferem com o extrato.')
-    result=verify(rows,balances,start,end)
+    for lo,hi,incoming,outgoing in ranges:
+        items=section_rows[(lo,hi)]
+        if sum(r['signed_amount'] for r in items if r['signed_amount']>0)!=incoming or -sum(r['signed_amount'] for r in items if r['signed_amount']<0)!=outgoing:
+            raise ValueError(f'Entradas/saídas C6 não conferem na seção {lo:%d/%m/%Y} a {hi:%d/%m/%Y}.')
+    # O banco pode publicar os movimentos de fim de semana sem saldo
+    # contábil para esses dias. Só aceitamos a cauda sem saldo quando todas
+    # as operações dela têm processamento posterior ao período exportado.
+    if not balances or any(not start<=d<=end for d in balances):
+        raise ValueError('C6 sem saldo contábil válido no período. Exporte também um dia anterior já processado.')
+    last=max(balances)
+    pending=[r for r in rows if r['accounting_date']>last]
+    if pending:
+        if any(r['date']<=last or r['accounting_date']<=end for r in pending):
+            raise ValueError('C6 sem saldo contábil para movimentos já processados ou com datas ambíguas. Confira o período.')
+        confirmed=[r for r in rows if r['accounting_date']<=last]
+        result=verify(confirmed,balances,start,last)
+    else:
+        result=verify(rows,balances,start,end)
     export_date=re.search(r'Exportado em (\d{2}/\d{2}/\d{2,4})',text)
     export_balance=re.search(r'Saldo no dia da exportação[^\n]*\n[^\n]*?R\$\s*'+M+r'\s+(-?R\$\s*-?'+M+r')',text)
     if export_date and export_balance:
@@ -178,4 +215,8 @@ def read_pdf(content,password=''):
     except ValueError: raise
     except Exception: raise ValueError('Não foi possível ler o PDF com segurança. Confira o arquivo ou use XLS/XLSX.') from None
     rows,account,(opening,closing,last),start,end=result
-    return dict(profile=profile,rows=rows,account=account,agency=agency,opening=opening,closing=closing,last=last,start=start,end=end)
+    pending=[r for r in rows if profile=='c6' and r.get('accounting_date',r['date'])>last]
+    projected=closing+sum((r['signed_amount'] for r in pending),Decimal('0'))
+    return dict(profile=profile,rows=rows,account=account,agency=agency,opening=opening,closing=closing,last=last,start=start,end=end,
+                pending_count=len(pending),projected_closing=projected,
+                pending_until=max((r['accounting_date'] for r in pending),default=None))
