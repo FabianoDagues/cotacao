@@ -1,2 +1,2 @@
-Sistema de Cotação V7.18 — diagnóstico do importador PDF e períodos mensais C6
-Base V7.17
+Sistema de Cotação V7.19 — OFX, Sicoob PDF e reinicialização controlada
+Base V7.18

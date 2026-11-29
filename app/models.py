@@ -263,3 +263,15 @@ class WriteOffClosingConfig(Base):
     __tablename__ = 'write_off_closing_config'
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     start_period: Mapped[date] = mapped_column(Date)
+
+
+class BankImportReset(Base):
+    """Audit snapshot and opening-balance anchor for a scoped bank reimport."""
+    __tablename__ = "bank_import_resets"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("financial_accounts.id"), index=True)
+    start_date: Mapped[date] = mapped_column(Date)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    snapshot: Mapped[str] = mapped_column(Text)
+    awaiting_opening: Mapped[bool] = mapped_column(Boolean, default=True)

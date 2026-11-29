@@ -5,6 +5,8 @@ import os
 import re
 import unicodedata
 import uuid
+import secrets
+import hmac
 from collections import defaultdict, Counter
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -14,14 +16,16 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Request, Depends, Form, UploadFile, File, HTTPException
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select, func, delete
+from sqlalchemy import select, func, delete, text
 from sqlalchemy.orm import Session
 from openpyxl import load_workbook
 
 from .db import get_db, SessionLocal
 from .bank_pdf import read_pdf, PDF_IMPORT_VERSION
+from .bank_ofx import read_ofx
+from .security import verify_password
 from .closing import finance_lines, finance_pending
 from .models import (
     User,
@@ -30,6 +34,7 @@ from .models import (
     BankStatementImport,
     CashTransaction,
     CashClassificationRule,
+    BankImportReset,
 )
 
 try:
@@ -474,7 +479,9 @@ def cashflow_page(
     if tipo:
         return_params.append(("tipo", tipo))
     return_to = "/admin/financeiro?" + urlencode(return_params)
+    pending_resets=db.scalars(select(BankImportReset).where(BankImportReset.awaiting_opening.is_(True))).all()
     return templates.TemplateResponse(request, "cashflow.html", {
+        "reset_accounts": [account_map[r.account_id].name for r in pending_resets if r.account_id in account_map],
         "user": user,
         "transactions": txs,
         "accounts": accounts,
@@ -873,6 +880,7 @@ BANK_PROFILE_LABELS = {
     "itau": "Itaú",
     "sicoob": "Sicoob",
     "c6": "C6 Bank",
+    "nubank": "Nubank",
     "generic": "Genérico",
 }
 
@@ -891,7 +899,9 @@ def profile_from_bank_name(bank_name: Optional[str]) -> str:
         return "itau"
     if "sicoob" in bank:
         return "sicoob"
-    if bank == "c6" or "c6 bank" in bank:
+    if "nubank" in bank or "nu pagamentos" in bank:
+        return "nubank"
+    if bank == "c6" or "c6 bank" in bank or "c6bank" in bank:
         return "c6"
     return "generic"
 
@@ -1335,46 +1345,204 @@ def plan_statement_import(db, account, rows, pdf_info):
     return result
 
 
+def plan_ofx_import(db, account, rows, info):
+    old=db.scalars(select(CashTransaction).where(CashTransaction.account_id==account.id,
+        CashTransaction.transaction_date>=info["start"],CashTransaction.transaction_date<=info["last"],
+        CashTransaction.source=="bank_import")).all()
+    def raw(tx):
+        try: return json.loads(tx.raw_data or "{}")
+        except (ValueError, TypeError): return {}
+    if any(not raw(tx).get("fitid") for tx in old):
+        raise ValueError("Há lançamentos de PDF/Excel nesse período. Use a reinicialização por conta antes da primeira importação OFX, ou escolha um período sem sobreposição.")
+    plan=[]; matched=set()
+    keys=[hashlib.sha256(f'OFX|{account.id}|{r["fitid"]}'.encode()).hexdigest() for r in rows]
+    # Query in chunks to support SQLite as well as PostgreSQL.
+    existing={}
+    for i in range(0,len(keys),500):
+        existing.update({t.import_key:t for t in db.scalars(select(CashTransaction).where(CashTransaction.import_key.in_(keys[i:i+500]))).all()})
+    manual=db.scalars(select(CashTransaction).where(CashTransaction.account_id==account.id,
+        CashTransaction.transaction_date>=info["start"],CashTransaction.transaction_date<=info["last"],
+        CashTransaction.source!="bank_import")).all()
+    manual_keys={(t.transaction_date,tx_sign(t.transaction_type)*Decimal(t.amount)) for t in manual
+        if not (t.source=="transfer" and t.transfer_ref and not t.reconciled)}
+    for r,k in zip(rows,keys):
+        t=existing.get(k)
+        if t:
+            if t.account_id!=account.id or t.transaction_date!=r["date"] or tx_sign(t.transaction_type)*Decimal(t.amount)!=r["signed_amount"]:
+                raise ValueError(f'OFX: FITID já registrado com data ou valor diferente ({r["date"]:%d/%m/%Y}). Nenhum lançamento gravado.')
+            matched.add(t.id)
+        elif (r["date"],r["signed_amount"]) in manual_keys:
+            raise ValueError(f'OFX: possível duplicidade com lançamento manual em {r["date"]:%d/%m/%Y}, R$ {r["signed_amount"]:.2f}. Confira no fluxo de caixa.')
+        plan.append((r,k,t is not None))
+    if any(t.id not in matched for t in old):
+        raise ValueError('OFX sobreposto sem todos os FITIDs previamente importados. Exporte o período completo ou confira os lançamentos anteriores.')
+    return plan
+
+
+def check_synthetic_matches(db,account,plan):
+    counts=Counter((r["date"],r["signed_amount"]) for r,k,dup in plan if not dup)
+    pending=db.scalars(select(CashTransaction).where(CashTransaction.account_id==account.id,
+        CashTransaction.source=="transfer",CashTransaction.reconciled.is_(False),CashTransaction.transfer_ref.is_not(None))).all()
+    pending_counts=Counter((t.transaction_date,tx_sign(t.transaction_type)*Decimal(t.amount)) for t in pending)
+    for key,n in counts.items():
+        if pending_counts[key] and (n!=1 or pending_counts[key]!=1):
+            raise ValueError(f'Transferência pendente ambígua em {key[0]:%d/%m/%Y}, R$ {key[1]:.2f}. Confira antes de importar.')
+
+
+def reset_info(db,account,start):
+    imported=db.scalars(select(CashTransaction).where(CashTransaction.account_id==account.id,
+        CashTransaction.transaction_date>=start,CashTransaction.source=="bank_import")).all()
+    refs={t.transfer_ref for t in imported if t.transfer_ref}
+    paired=[]
+    for ref in refs:
+        paired.extend(db.scalars(select(CashTransaction).where(CashTransaction.transfer_ref==ref)).all())
+    all_rows={t.id:t for t in imported+paired}
+    preserve=set()
+    for t in imported:
+        # Keep the bank leg of a previously linked transfer as
+        # an unreconciled placeholder; reimport confirms it instead of doubling it.
+        if t.transfer_ref and any(o.id!=t.id and o.transfer_ref==t.transfer_ref for o in paired):
+            preserve.add(t.id)
+    batches=db.scalars(select(BankStatementImport).where(BankStatementImport.financial_account_id==account.id)).all()
+    affected={t.bank_import_id for t in imported if t.bank_import_id}
+    used=set(db.scalars(select(CashTransaction.bank_import_id).where(CashTransaction.account_id==account.id,CashTransaction.bank_import_id.is_not(None))).all())
+    batches=[b for b in batches if b.id in affected or b.id not in used]
+    return imported,all_rows,preserve,batches
+
+
+def serial_row(obj):
+    return {c.name:getattr(obj,c.name) for c in obj.__table__.columns}
+
+
+def reset_page(request,db,user,account_id=None,start=None,error=None):
+    accounts=db.scalars(select(FinancialAccount).where(FinancialAccount.account_type=="bank").order_by(FinancialAccount.name)).all()
+    resets=db.scalars(select(BankImportReset).order_by(BankImportReset.id.desc()).limit(30)).all()
+    account=next((a for a in accounts if a.id==account_id),None)
+    start=start or now_local().date().replace(day=1)
+    info=reset_info(db,account,start) if account else None
+    token=secrets.token_urlsafe(32); request.session["bank_reset_csrf"]=token
+    request.session["bank_reset_scope"]=[account_id,str(start)]
+    return templates.TemplateResponse(request,"bank_reset.html",dict(user=user,accounts=accounts,account=account,start=start,info=info,resets=resets,token=token,error=error),status_code=400 if error else 200,headers={"Cache-Control":"no-store"})
+
+
+@router.get("/admin/financeiro/importar/reiniciar",response_class=HTMLResponse)
+def bank_reset_page(request:Request,account_id:Optional[int]=None,inicio:Optional[date]=None,db:Session=Depends(get_db)):
+    return reset_page(request,db,require_admin(request,db),account_id,inicio)
+
+
+@router.post("/admin/financeiro/importar/reiniciar",response_class=HTMLResponse)
+def bank_reset_submit(request:Request,account_id:int=Form(...),inicio:date=Form(...),password:str=Form(...),confirmacao:str=Form(...),token:str=Form(...),db:Session=Depends(get_db)):
+    user=require_admin(request,db)
+    try:
+        if not hmac.compare_digest(token,request.session.get("bank_reset_csrf","")) or not token or request.session.get("bank_reset_scope")!=[account_id,str(inicio)]:
+            raise ValueError('Confirmação expirada. Abra a tela novamente.')
+        if confirmacao!="REIMPORTAR" or not verify_password(password,user.password_hash):
+            raise ValueError('Confirme digitando REIMPORTAR e informe sua senha de administrador.')
+        if inicio>now_local().date(): raise ValueError('A data inicial não pode ser futura.')
+        accounts=db.scalars(select(FinancialAccount).order_by(FinancialAccount.id).with_for_update()).all()
+        account=next((a for a in accounts if a.id==account_id and a.account_type=="bank"),None)
+        if not account: raise ValueError('Selecione uma conta bancária.')
+        if db.get_bind().dialect.name=="postgresql":
+            db.execute(text("LOCK TABLE cash_transactions, bank_statement_imports IN SHARE ROW EXCLUSIVE MODE"))
+        imported,all_rows,preserve,batches=reset_info(db,account,inicio)
+        if not imported: raise ValueError('Não há lançamentos importados para remover nesse período.')
+        snapshot_rows=dict(all_rows)
+        for b in batches:
+            snapshot_rows.update({t.id:t for t in db.scalars(select(CashTransaction).where(CashTransaction.bank_import_id==b.id)).all()})
+        snapshot=json.dumps(dict(account=serial_row(account),transactions=[serial_row(t) for t in snapshot_rows.values()],imports=[serial_row(b) for b in batches],start=inicio),default=str,ensure_ascii=False)
+        reset=BankImportReset(account_id=account.id,start_date=inicio,created_by_user_id=user.id,snapshot=snapshot,awaiting_opening=True)
+        db.add(reset)
+        removed={t.id for t in imported if t.id not in preserve}
+        removed_refs={t.transfer_ref for t in imported if t.id in removed and t.transfer_ref}
+        for t in all_rows.values():
+            if t.id in removed: db.delete(t)
+            elif t.id in preserve:
+                t.source="transfer"; t.bank_import_id=None; t.import_key=None; t.raw_data=None; t.reconciled=False
+            elif t.transfer_ref in removed_refs:
+                t.transfer_ref=None; t.reconciled=False
+        db.flush()
+        for b in batches:
+            # Retained older movements keep their transaction identity; only
+            # the file receipt is released so a spanning file can be reread.
+            for t in db.scalars(select(CashTransaction).where(CashTransaction.bank_import_id==b.id)).all(): t.bank_import_id=None
+            db.flush(); db.delete(b)
+        if account.last_statement_date and account.last_statement_date>=inicio:
+            account.last_statement_date=None; account.last_statement_balance=None
+        # Older resets no longer control the next opening balance.
+        for r in db.scalars(select(BankImportReset).where(BankImportReset.account_id==account.id,BankImportReset.awaiting_opening.is_(True))).all():
+            if r is not reset: r.awaiting_opening=False
+        db.flush(); rid=reset.id; db.commit()
+        request.session.pop("bank_reset_csrf",None)
+        return RedirectResponse('/admin/financeiro/importar/reiniciar?account_id='+str(account_id)+'&inicio='+str(inicio)+'&msg='+quote(f'{len(removed)} importados removidos; {len(preserve)} contrapartidas preservadas. Backup #{rid}. Importe novamente a partir da data escolhida.'),303)
+    except Exception as exc:
+        db.rollback(); return reset_page(request,db,user,account_id,inicio,str(exc) if isinstance(exc,ValueError) else 'Não foi possível concluir a limpeza. Nenhuma alteração gravada.')
+
+
+@router.get("/admin/financeiro/importar/reiniciar/{reset_id}/backup")
+def bank_reset_backup(reset_id:int,request:Request,db:Session=Depends(get_db)):
+    require_admin(request,db)
+    reset=db.get(BankImportReset,reset_id)
+    if not reset: raise HTTPException(404)
+    return Response(reset.snapshot,media_type="application/json",headers={"Content-Disposition":f'attachment; filename="backup-financeiro-{reset.id}.json"',"Cache-Control":"no-store"})
+
+
 @router.post("/admin/financeiro/importar", response_class=HTMLResponse)
 async def bank_import_submit(request:Request, account_id:int=Form(...), statement:UploadFile=File(...), pdf_password:str=Form(""), mode:str=Form("import"), db:Session=Depends(get_db)):
     user=require_admin(request,db)
     content=await statement.read(12*1024*1024+1); file_hash=hashlib.sha256(content).hexdigest()
     # Serialize imports for the same financial account on PostgreSQL.
-    account=db.scalar(select(FinancialAccount).where(FinancialAccount.id==account_id).with_for_update())
+    locked=db.scalars(select(FinancialAccount).order_by(FinancialAccount.id).with_for_update()).all()
+    account=next((a for a in locked if a.id==account_id),None)
     if not account or account.account_type!="bank": raise HTTPException(400,"Selecione uma conta bancária")
-    if db.scalar(select(BankStatementImport).where(BankStatementImport.financial_account_id==account.id,BankStatementImport.file_hash==file_hash)):
+    if mode!="validate" and db.scalar(select(BankStatementImport).where(BankStatementImport.financial_account_id==account.id,BankStatementImport.file_hash==file_hash)):
         return RedirectResponse("/admin/financeiro/importar?msg=Este arquivo de extrato já foi importado. Nenhum lançamento foi duplicado",303)
     try:
         if len(content)>12*1024*1024: raise ValueError("Arquivo superior a 12 MB.")
-        pdf_info=None
         account_profile=profile_from_bank_name(account.bank_name or account.name)
-        if Path(statement.filename or "").suffix.lower()==".pdf":
-            pdf_info=read_pdf(content,pdf_password)
-            file_profile=pdf_info["profile"]
-            if account_profile!=file_profile: raise ValueError("Banco do PDF não corresponde à conta selecionada. Confira o cadastro.")
-            def account_digits(v): return re.sub(r"\D","",str(v or "")).lstrip("0")
-            if not account_digits(account.account_number) or account_digits(account.account_number)!=account_digits(pdf_info["account"]):
-                raise ValueError("Número da conta do PDF não confere. Cadastre o número da conta com o dígito em Contas e confira o banco selecionado.")
-            if account.agency and account_digits(account.agency)!=account_digits(pdf_info["agency"]):
-                raise ValueError("Agência/cooperativa do PDF não confere com o cadastro da conta.")
-            rows=pdf_info["rows"]
-        else:
-            matrix=read_statement_matrix(statement.filename or "extrato.xlsx",content)
-            file_profile=detect_bank_profile(matrix, None)
-            rows=parse_statement_rows(matrix)
-        if file_profile != "generic" and account_profile != "generic" and file_profile != account_profile:
-            raise ValueError(
-                f"O arquivo parece ser do banco {BANK_PROFILE_LABELS.get(file_profile,file_profile)}, "
-                f"mas a conta selecionada está cadastrada como {BANK_PROFILE_LABELS.get(account_profile,account.bank_name)}. "
-                "Selecione a conta correta ou confira o arquivo antes de importar."
-            )
-        profile=file_profile if file_profile != "generic" else account_profile
-        plan=plan_statement_import(db,account,rows,pdf_info)
+        suffix=Path(statement.filename or "").suffix.lower()
+        fmt="pdf" if account_profile=="sicoob" else "ofx"
+        if suffix!="."+fmt: raise ValueError(f'Esta conta aceita somente {fmt.upper()}.')
+        if account_profile not in {"c6","itau","nubank","sicoob"}: raise ValueError('Cadastre o nome do banco corretamente: C6 Bank, Itaú, Nubank ou Sicoob.')
+        pdf_info=read_pdf(content,pdf_password) if fmt=="pdf" else read_ofx(content)
+        file_profile=pdf_info["profile"]
+        if account_profile!=file_profile: raise ValueError("Banco do arquivo não corresponde à conta selecionada. Confira o cadastro.")
+        def account_digits(v): return re.sub(r"\D","",str(v or "")).lstrip("0")
+        if not account_digits(account.account_number) or account_digits(account.account_number)!=account_digits(pdf_info["account"]):
+            raise ValueError("Número da conta do extrato não confere. Cadastre o número com o dígito em Contas.")
+        if account.agency and pdf_info.get("agency") and account_digits(account.agency)!=account_digits(pdf_info["agency"]):
+            raise ValueError("Agência/cooperativa do extrato não confere com o cadastro.")
+        rows=pdf_info["rows"]; profile=file_profile
+        if mode=="validate":
+            credits=sum((r["signed_amount"] for r in rows if r["signed_amount"]>0),Decimal("0"))
+            debits=-sum((r["signed_amount"] for r in rows if r["signed_amount"]<0),Decimal("0"))
+            msg=f'Validação do arquivo sem gravação e sem comparar o histórico: {fmt.upper()} {BANK_PROFILE_LABELS[profile]}, {pdf_info["start"]:%d/%m/%Y} a {pdf_info["end"]:%d/%m/%Y}; {len(rows)} movimentos; entradas R$ {credits:.2f}; saídas R$ {debits:.2f}; saldo inicial {"inferido" if fmt=="ofx" else "informado"} R$ {pdf_info["opening"]:.2f}; saldo contábil R$ {pdf_info["closing"]:.2f} em {pdf_info["last"]:%d/%m/%Y}. Compare com o extrato original. Esta validação não garante a conciliação com o histórico do sistema.'
+            db.rollback(); return render_bank_import(request,db,user,message=msg)
+        if mode not in {"preview","import"}: raise ValueError("Operação inválida.")
+        reset=db.scalar(select(BankImportReset).where(BankImportReset.account_id==account.id,BankImportReset.awaiting_opening.is_(True)).order_by(BankImportReset.id.desc()).limit(1))
+        if reset and pdf_info["start"]!=reset.start_date:
+            raise ValueError(f'Primeira importação após limpeza deve começar em {reset.start_date:%d/%m/%Y}.')
+        plan=plan_ofx_import(db,account,rows,pdf_info) if fmt=="ofx" else plan_statement_import(db,account,rows,pdf_info)
+        check_synthetic_matches(db,account,plan)
+        before=account_balance(db,account,pdf_info["start"]-timedelta(days=1))
+        prior=db.scalar(select(func.count(CashTransaction.id)).where(CashTransaction.account_id==account.id,CashTransaction.transaction_date<pdf_info["start"])) or 0
+        existing_count=db.scalar(select(func.count(CashTransaction.id)).where(CashTransaction.account_id==account.id)) or 0
+        # Re-anchor only after explicit reset with no older movements, or on a
+        # completely empty account with zero initial balance. Never rewrite history.
+        anchor=(reset is not None and prior==0) or (existing_count==0 and Decimal(account.opening_balance or 0)==0)
+        if not anchor and before!=pdf_info["opening"]:
+            raise ValueError(f'Saldo anterior do sistema R$ {before:.2f} difere do saldo inicial inferido/informado no extrato R$ {pdf_info["opening"]:.2f}. Confira lançamentos anteriores e saldo inicial em Bancos e caixa.')
         if mode=="preview":
+            projected=account_balance(db,account,pdf_info["last"])
+            if anchor: projected+=pdf_info["opening"]-Decimal(account.opening_balance or 0)
+            for item,_,duplicate in plan:
+                if not duplicate and item["date"]<=pdf_info["last"] and not synthetic_transfer_match(db,account.id,item):
+                    projected+=item["signed_amount"]
+            if projected!=pdf_info["closing"]:
+                raise ValueError(f'Conferência: saldo projetado R$ {projected:.2f} difere do saldo contábil R$ {pdf_info["closing"]:.2f}. Nenhum lançamento gravado.')
             n=sum(not duplicate for _,_,duplicate in plan)
             msg=f"Conferência sem gravação: {len(rows)} movimentos; {n} ainda não encontrados no sistema; {len(rows)-n} já importados."
             if pdf_info:
-                msg+=f" PDF {BANK_PROFILE_LABELS[file_profile]}: totais conferidos; saldo inicial R$ {pdf_info['opening']:.2f}; último saldo contábil informado em {pdf_info['last']:%d/%m/%Y}: R$ {pdf_info['closing']:.2f}."
+                msg+=f" {fmt.upper()} {BANK_PROFILE_LABELS[file_profile]}: saldo projetado R$ {projected:.2f}; saldo inicial R$ {pdf_info['opening']:.2f}; último saldo contábil informado em {pdf_info['last']:%d/%m/%Y}: R$ {pdf_info['closing']:.2f}."
                 if pdf_info.get("pending_count"):
                     msg+=f" {pdf_info['pending_count']} movimento(s) com processamento posterior ao período (até {pdf_info['pending_until']:%d/%m/%Y}); serão registrados na data da transação. Saldo calculado até {pdf_info['end']:%d/%m/%Y}: R$ {pdf_info['projected_closing']:.2f}, provisório, sem confirmação contábil do banco."
             db.rollback()
@@ -1400,7 +1568,7 @@ async def bank_import_submit(request:Request, account_id:int=Form(...), statemen
                     last_balance=balance; last_balance_date=item["date"]
                 continue
 
-            raw_payload={"profile":profile,"format":"pdf" if pdf_info else "spreadsheet","identity":statement_identity(item),"tax_id":item.get("tax_id"),"row":item["raw"],"accounting_date":item.get("accounting_date")}
+            raw_payload={"profile":profile,"format":fmt,"fitid":item.get("fitid"),"identity":statement_identity(item),"tax_id":item.get("tax_id"),"row":item["raw"],"accounting_date":item.get("accounting_date")}
 
             # Se uma transferência foi criada manualmente pelo outro lado, concilia em vez de duplicar.
             synthetic=synthetic_transfer_match(db, account.id, item)
@@ -1455,9 +1623,12 @@ async def bank_import_submit(request:Request, account_id:int=Form(...), statemen
         if last_balance is not None:
             if account.last_statement_date is None or last_balance_date>=account.last_statement_date:
                 account.last_statement_balance=last_balance; account.last_statement_date=last_balance_date
-            if existing_tx_count==0 and Decimal(account.opening_balance or 0)==0:
-                account.opening_balance=pdf_info["opening"] if pdf_info else last_balance-signed_sum
+            if anchor:
+                account.opening_balance=pdf_info["opening"]
         difference=account_balance(db,account,last_balance_date)-last_balance if pdf_info else Decimal("0")
+        if difference:
+            raise ValueError(f'Saldo final do sistema R$ {last_balance+difference:.2f} não confere com o saldo contábil R$ {last_balance:.2f}. Nenhum lançamento gravado. Confira lançamentos manuais e transferências.')
+        if reset: reset.awaiting_opening=False
         db.commit()
         profile_label=BANK_PROFILE_LABELS.get(profile,profile)
         msg=f"{imported} novos lançamentos importados ({profile_label})"
@@ -1474,8 +1645,8 @@ async def bank_import_submit(request:Request, account_id:int=Form(...), statemen
         if pdf_info and pdf_info.get("pending_count"):
             msg+=f"; {pdf_info['pending_count']} movimento(s) do arquivo com processamento posterior ao período. Último saldo contábil informado: {pdf_info['last']:%d/%m/%Y}, R$ {pdf_info['closing']:.2f}. Saldo calculado até {pdf_info['end']:%d/%m/%Y}: R$ {pdf_info['projected_closing']:.2f} (provisório; confira após o processamento)."
         if pdf_info and difference:
-            msg+="; atenção: saldo registrado difere do saldo do PDF. Confira o saldo inicial e lançamentos anteriores; nenhum ajuste artificial foi criado."
+            msg+="; atenção: saldo registrado difere do saldo do extrato. Confira o saldo inicial e lançamentos anteriores; nenhum ajuste artificial foi criado."
         return RedirectResponse("/admin/financeiro/importar?"+urlencode({"msg":msg}),303)
     except Exception as exc:
         db.rollback()
-        return render_bank_import(request,db,user,error=(str(exc) if isinstance(exc,ValueError) else "Não foi possível concluir a importação. Nenhum lançamento foi gravado.") + f" [Importador PDF V{PDF_IMPORT_VERSION}]")
+        return render_bank_import(request,db,user,error=(str(exc) if isinstance(exc,ValueError) else "Não foi possível concluir a importação. Nenhum lançamento foi gravado.") + f" [Importador bancário V{PDF_IMPORT_VERSION}]")

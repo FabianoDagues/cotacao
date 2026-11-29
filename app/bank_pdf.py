@@ -6,7 +6,7 @@ from decimal import Decimal
 from collections import defaultdict, Counter
 
 M = r'\d[\d.]*,\d{2}'
-PDF_IMPORT_VERSION = '7.18'
+PDF_IMPORT_VERSION = '7.19'
 
 def norm(s):
     return ' '.join(''.join(c for c in unicodedata.normalize('NFKD',s) if not unicodedata.combining(c)).lower().split())
@@ -69,9 +69,17 @@ def sicoob(text):
         m=re.fullmatch(r'(\d{2}/\d{2})\s+(.+?)\s+('+M+r')([CD*])',s)
         if m:
             finish(); current=None
-            ds,desc,amt,sign=m.groups(); d=short_date(ds,start,end,label="Data Sicoob",allow_previous=True); val=money(amt)*(-1 if sign=='D' else 1); nd=norm(desc)
-            if nd=='saldo anterior': opening=val
-            elif nd.startswith('saldo bloq'): continue
+            ds,desc,amt,sign=m.groups(); val=money(amt)*(-1 if sign=='D' else 1); nd=norm(desc)
+            if nd=='saldo anterior' or nd.startswith('saldo bloq.anterior') or nd.startswith('saldo bloq anterior'):
+                # The opening balance can refer to the last banking movement, weeks earlier.
+                d=short_date(ds,start-timedelta(days=365),start,label="Saldo anterior Sicoob")
+                if rows or balances: raise ValueError('Saldo anterior Sicoob apareceu após movimentos.')
+                if nd=='saldo anterior':
+                    if opening is not None or sign not in 'CD': raise ValueError('Saldo anterior Sicoob repetido ou inválido.')
+                    opening=val
+                continue
+            d=short_date(ds,start,end,label="Data de movimento Sicoob")
+            if nd.startswith('saldo bloq'): continue
             elif nd=='saldo do dia': balances[d]=val
             elif sign in 'CD': current=(d,desc,val,[])
             else: raise ValueError('Natureza de lançamento Sicoob desconhecida.')

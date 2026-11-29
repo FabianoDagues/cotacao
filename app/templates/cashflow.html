@@ -17,6 +17,7 @@
     </div>
   </div>
 
+  {% if reset_accounts %}<div class="alert"><strong>Saldo provisório:</strong> reimportação pendente em {{reset_accounts|join(", ")}}. <a href="/admin/financeiro/importar/reiniciar">Acompanhar reinicialização</a>.</div>{% endif %}
   {% if message %}<div class="success">{{ message }}</div>{% endif %}
 
   <section class="finance-filter-box">
