@@ -168,6 +168,7 @@ class CashTransaction(Base):
     bank_import_id: Mapped[int | None] = mapped_column(ForeignKey("bank_statement_imports.id", ondelete="SET NULL"), nullable=True, index=True)
     import_key: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True, index=True)
     transfer_ref: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    transfer_other_account_id: Mapped[int | None] = mapped_column(ForeignKey("financial_accounts.id", ondelete="RESTRICT"), nullable=True)
     reconciled: Mapped[bool] = mapped_column(Boolean, default=False)
     raw_data: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

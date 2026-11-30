@@ -96,7 +96,7 @@ def ensure_runtime_schema():
                 conn.execute(text(f"ALTER TABLE users ADD COLUMN must_change_password BOOLEAN NOT NULL DEFAULT {default_value}"))
 
     # Colunas novas são opcionais para preservar registros anteriores.
-    additions = {"users": {"department_id": "INTEGER REFERENCES departments(id)"},
+    additions = {"cash_transactions": {"transfer_other_account_id": "INTEGER REFERENCES financial_accounts(id)"}, "users": {"department_id": "INTEGER REFERENCES departments(id)"},
                  "catalog_products": {"closing_group_id": "INTEGER REFERENCES cash_groups(id)", "source_real_cost": "NUMERIC(14,4)", "sale_price": "NUMERIC(14,4)", "icms": "VARCHAR(40)", "traditional_margin": "NUMERIC(14,4)", "source_status": "VARCHAR(20)", "source_barcode": "VARCHAR(80)", "ncm": "VARCHAR(20)"},
                  "product_write_offs": {"closing_group_id": "INTEGER REFERENCES cash_groups(id)", "department_id": "INTEGER REFERENCES departments(id)", "department_name": "VARCHAR(120)", "operator_name": "VARCHAR(120)", "catalog_barcode": "VARCHAR(80)"}}
     with engine.begin() as conn:

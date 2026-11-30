@@ -1,16 +1,28 @@
-{% extends "base.html" %}{% block title %}Marcar transferência{% endblock %}{% block content %}
-<div class="page-head"><div><h1>Marcar como transferência entre contas</h1><p class="muted">Use quando o extrato não reconheceu automaticamente uma transferência entre seus bancos/caixas.</p></div><a class="button" href="/admin/financeiro">Voltar</a></div>
+{% extends "base.html" %}{% block title %}Transferência entre contas{% endblock %}{% block content %}
+<div class="page-head"><div><h1>Transferência entre contas</h1><p class="muted">Escolha como registrar ou conciliar a contrapartida, sem duplicar valores.</p></div><a class="button" href="{{return_to}}">Voltar</a></div>
 <div class="card stack narrow-form">
+  {% if error %}<div class="error">{{error}}</div>{% endif %}
   <div><strong>Data:</strong> {{tx.transaction_date.strftime('%d/%m/%Y')}}</div>
-  <div><strong>Conta do lançamento:</strong> {{current_account.name if current_account else tx.account_id}}</div>
+  <div><strong>Conta:</strong> {{current_account.name if current_account else tx.account_id}}</div>
   <div><strong>Descrição:</strong> {{tx.description}}</div>
   <div><strong>Valor:</strong> R$ {{'%.2f'|format(tx.amount)|replace('.', ',')}}</div>
-  <div class="info">{{'Este valor entrou nesta conta. Selecione de qual outra conta ele saiu.' if tx.transaction_type=='income' else 'Este valor saiu desta conta. Selecione em qual outra conta ele entrou.'}}</div>
   <form method="post" class="stack">
-    <label>{{'Conta de origem' if tx.transaction_type=='income' else 'Conta de destino'}}
-      <select name="other_account_id" required><option value="">Selecione...</option>{% for a in accounts if a.id!=tx.account_id %}<option value="{{a.id}}">{{a.name}}</option>{% endfor %}</select>
+    <input type="hidden" name="return_to" value="{{return_to}}">
+    <label>{{'Conta de origem' if incoming else 'Conta de destino'}}
+      <select id="other-account" name="other_account_id" required><option value="">Selecione...</option>{% for a in accounts if a.id!=tx.account_id %}<option value="{{a.id}}" data-type="{{a.account_type}}" {% if selected==a.id %}selected{% endif %}>{{a.name}}</option>{% endfor %}</select>
     </label>
-    <div class="form-actions"><button class="primary">Confirmar transferência</button><a class="button" href="/admin/financeiro">Cancelar</a></div>
+    <fieldset class="stack" style="border:1px solid #cbd5e1;border-radius:8px;padding:12px">
+      <legend><strong>O que fazer na outra conta?</strong></legend>
+      <label style="display:flex;align-items:flex-start;gap:10px"><input style="width:auto" type="radio" name="transfer_mode" value="wait" {% if mode=='wait' %}checked{% endif %}><span><strong>Somente conciliar / aguardar extrato</strong><br><small>Não cria movimento na outra conta. Ao importar, o sistema procura a contrapartida de mesmo valor e data, se for única.</small></span></label>
+      <label style="display:flex;align-items:flex-start;gap:10px"><input style="width:auto" type="radio" name="transfer_mode" value="create" {% if mode=='create' %}checked{% endif %}><span><strong>Criar lançamento na outra conta</strong><br><small>Movimenta a outra conta imediatamente. Indicado para caixa físico. Se for banco, ficará pendente até a importação.</small></span></label>
+      <label style="display:flex;align-items:flex-start;gap:10px"><input style="width:auto" type="radio" name="transfer_mode" value="link" {% if mode=='link' %}checked{% endif %}><span><strong>Vincular lançamento existente</strong><br><small>Se a outra conta já possui o movimento, selecione-o abaixo. Aceita diferença de até 3 dias.</small></span></label>
+    </fieldset>
+    <div id="candidate-box" class="stack"><label>Contrapartida existente<select id="counterpart" name="counterpart_id"><option value="">Selecione um lançamento...</option>{% for c in candidates %}<option value="{{c.id}}" data-account="{{c.account_id}}">{{account_names.get(c.account_id,c.account_id)}} | {{c.transaction_date.strftime('%d/%m/%Y')}} | R$ {{'%.2f'|format(c.amount)|replace('.', ',')}} | {{c.description}}</option>{% endfor %}</select></label><small class="muted">Confira a descrição antes de vincular. Se não aparecer, aguarde o extrato.</small></div>
+    <div class="info">Transferências não são receitas nem despesas. Sem contrapartida, o saldo consolidado pode ficar temporariamente diferente.</div>
+    <div class="form-actions"><button class="primary">Confirmar transferência</button><a class="button" href="{{return_to}}">Cancelar</a></div>
   </form>
 </div>
+<script>
+(()=>{const account=document.getElementById('other-account'), peer=document.getElementById('counterpart'), box=document.getElementById('candidate-box'), modes=[...document.querySelectorAll('[name=transfer_mode]')];function sync(change){const cash=account.selectedOptions[0]?.dataset.type==='cash';const wait=modes.find(x=>x.value==='wait');wait.disabled=cash;if(cash&&wait.checked)modes.find(x=>x.value==='create').checked=true;for(const o of peer.options){if(o.value){o.hidden=o.dataset.account!==account.value;o.disabled=o.hidden;}}if(peer.selectedOptions[0]?.disabled)peer.value='';const link=modes.find(x=>x.value==='link').checked;box.hidden=!link;peer.required=link;if(!link)peer.value='';}account.addEventListener('change',()=>sync(true));modes.forEach(x=>x.addEventListener('change',()=>sync(false)));sync(false);})();
+</script>
 {% endblock %}

@@ -18,8 +18,8 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Request, Depends, Form, UploadFile, File, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select, func, delete, text
-from sqlalchemy.orm import Session
+from sqlalchemy import select, func, delete, text, and_, or_, not_
+from sqlalchemy.orm import Session, aliased
 from openpyxl import load_workbook
 
 from .db import get_db, SessionLocal
@@ -369,9 +369,11 @@ def remember_classification_rule(db: Session, tx: CashTransaction, group: CashGr
         ))
 
 
+STATUS_LABELS = {"": "Todos", "conciliado": "Conciliados", "pendente": "Pendentes (inclui aguardando contrapartida)", "aguardando": "Aguardando contrapartida"}
+
 def filtered_transactions(
     db: Session, start: date, end: date, account_id: Optional[int],
-    group_id: Optional[int], subgroup_id: Optional[int], tx_type: Optional[str]
+    group_id: Optional[int], subgroup_id: Optional[int], tx_type: Optional[str], status: Optional[str] = None
 ):
     q = select(CashTransaction).where(CashTransaction.transaction_date >= start, CashTransaction.transaction_date <= end)
     if account_id:
@@ -386,6 +388,21 @@ def filtered_transactions(
             q = q.where(CashTransaction.transaction_type.in_(["transfer_in", "transfer_out"]))
         else:
             q = q.where(CashTransaction.transaction_type == tx_type)
+    if status:
+        if status not in STATUS_LABELS:
+            raise HTTPException(400, "Status inválido.")
+        peer = aliased(CashTransaction)
+        # Mesmo critério da coluna Status, independentemente da conta/período filtrados.
+        awaiting = and_(CashTransaction.transfer_ref.is_not(None),
+            CashTransaction.transfer_other_account_id.is_not(None),
+            ~select(peer.id).where(peer.transfer_ref == CashTransaction.transfer_ref,
+                                   peer.id != CashTransaction.id).exists())
+        if status == "aguardando":
+            q = q.where(awaiting)
+        elif status == "pendente":
+            q = q.where(or_(CashTransaction.reconciled.is_(False), awaiting))
+        else:
+            q = q.where(CashTransaction.reconciled.is_(True), not_(awaiting))
     return db.scalars(q.order_by(CashTransaction.transaction_date.desc(), CashTransaction.id.desc())).all()
 
 
@@ -417,6 +434,23 @@ def summarize_transactions(transactions):
     return entries, expenses, transfers_in, transfers_out, daily, group_totals
 
 
+def period_summary(db, txs, start, end, account_id, filtered):
+    entries, expenses, transfer_in, transfer_out, daily, group_totals = summarize_transactions(txs)
+    opening = total_balance_before(db, start, account_id)
+    # A seleção por categoria/tipo/status muda os totais da consulta, não o saldo da conta.
+    all_daily = summarize_transactions(filtered_transactions(db, start, end, account_id, None, None, None))[4] if filtered else daily
+    running = opening
+    daily_rows = []
+    for d in sorted(all_daily):
+        actual = all_daily[d]
+        running += actual["income"] - actual["expense"] + actual["transfer"]
+        if d in daily:
+            values = daily[d]
+            net = values["income"] - values["expense"]
+            daily_rows.append({"date": d, **values, "net": net, "movement": net + values["transfer"], "running": running})
+    return entries, expenses, transfer_in, transfer_out, group_totals, opening, daily_rows, running
+
+
 def build_group_rows(group_totals, group_map):
     rows = []
     for gid, values in group_totals.items():
@@ -443,6 +477,7 @@ def cashflow_page(
     grupo: Optional[int] = None,
     subgrupo: Optional[int] = None,
     tipo: Optional[str] = None,
+    status: Optional[str] = None,
     db: Session = Depends(get_db),
 ):
     user = require_admin(request, db)
@@ -455,19 +490,12 @@ def cashflow_page(
     category_group, category_subgroup = parse_category_filter(categoria)
     if categoria:
         grupo, subgrupo = category_group, category_subgroup
-    txs = filtered_transactions(db, start, end, account_id, grupo, subgrupo, tipo)
+    txs = filtered_transactions(db, start, end, account_id, grupo, subgrupo, tipo, status)
     accounts, groups, balances, bank_total, cash_total = finance_context(db)
     group_map, parent_groups, children_by_parent = group_hierarchy(groups)
     account_map = {a.id: a for a in accounts}
-    entries, expenses, transfer_in, transfer_out, daily, group_totals = summarize_transactions(txs)
-    opening = total_balance_before(db, start, account_id)
-    daily_rows = []
-    running = opening
-    for d in sorted(daily):
-        net = daily[d]["income"] - daily[d]["expense"]
-        movement = net + daily[d]["transfer"]
-        running += movement
-        daily_rows.append({"date": d, **daily[d], "net": net, "movement": movement, "running": running})
+    has_detail_filter = bool(grupo or subgrupo or tipo or status)
+    entries, expenses, transfer_in, transfer_out, group_totals, opening, daily_rows, period_end_balance = period_summary(db, txs, start, end, account_id, has_detail_filter)
     period_movement = entries + transfer_in - expenses - transfer_out
     group_rows = build_group_rows(group_totals, group_map)
     return_params = [("inicio", start.isoformat()), ("fim", end.isoformat())]
@@ -478,9 +506,18 @@ def cashflow_page(
         return_params.append(("categoria", selected_category_value))
     if tipo:
         return_params.append(("tipo", tipo))
+    if status:
+        return_params.append(("status", status))
     return_to = "/admin/financeiro?" + urlencode(return_params)
+    print_url = "/admin/financeiro/imprimir?" + urlencode(return_params)
+    other_params = [(k,v) for k,v in return_params if k not in ("inicio", "fim")]
+    def period_url(first,last):
+        return "/admin/financeiro?" + urlencode([("inicio",first.isoformat()),("fim",last.isoformat())] + other_params)
+    refs=Counter(db.scalars(select(CashTransaction.transfer_ref).where(CashTransaction.transfer_ref.is_not(None))).all())
+    open_transfer_ids={t.id for t in txs if not t.transfer_ref or refs[t.transfer_ref]==1}
     pending_resets=db.scalars(select(BankImportReset).where(BankImportReset.awaiting_opening.is_(True))).all()
     return templates.TemplateResponse(request, "cashflow.html", {
+        "open_transfer_ids":open_transfer_ids,
         "reset_accounts": [account_map[r.account_id].name for r in pending_resets if r.account_id in account_map],
         "user": user,
         "transactions": txs,
@@ -499,11 +536,12 @@ def cashflow_page(
         "result": entries - expenses,
         "period_movement": period_movement,
         "opening": opening,
-        "period_end_balance": opening + period_movement,
+        "period_end_balance": period_end_balance,
+        "has_detail_filter": has_detail_filter,
         "daily_rows": daily_rows,
         "group_rows": group_rows,
-        "closing_lines": finance_lines(db,start,end,account_id,grupo,subgrupo,tipo),
-        "closing_pending": finance_pending(db,start,end,account_id,tipo),
+        "closing_lines": [] if status else finance_lines(db,start,end,account_id,grupo,subgrupo,tipo),
+        "closing_pending": [] if status else finance_pending(db,start,end,account_id,tipo),
         "group_map": group_map,
         "account_map": account_map,
         "start": start,
@@ -513,6 +551,11 @@ def cashflow_page(
         "selected_subgroup": subgrupo,
         "selected_category": selected_category_value,
         "selected_type": tipo or "",
+        "selected_status": status or "",
+        "print_url": print_url,
+        "today_url": period_url(today,today),
+        "last7_url": period_url(today-timedelta(days=6),today),
+        "month_url": period_url(today.replace(day=1),today),
         "return_to": return_to,
         "return_to_encoded": quote(return_to, safe=""),
         "today": today,
@@ -532,6 +575,7 @@ def cashflow_print(
     grupo: Optional[int] = None,
     subgrupo: Optional[int] = None,
     tipo: Optional[str] = None,
+    status: Optional[str] = None,
     db: Session = Depends(get_db),
 ):
     user = require_admin(request, db)
@@ -542,35 +586,30 @@ def cashflow_print(
     category_group, category_subgroup = parse_category_filter(categoria)
     if categoria:
         grupo, subgrupo = category_group, category_subgroup
-    txs = filtered_transactions(db, start, end, account_id, grupo, subgrupo, tipo)
+    txs = filtered_transactions(db, start, end, account_id, grupo, subgrupo, tipo, status)
     accounts, groups, balances, bank_total, cash_total = finance_context(db)
     group_map, _, _ = group_hierarchy(groups)
     account_map = {a.id: a for a in accounts}
-    entries, expenses, transfer_in, transfer_out, daily, group_totals = summarize_transactions(txs)
-    opening = total_balance_before(db, start, account_id)
-    running = opening
-    daily_rows = []
-    for d in sorted(daily):
-        net = daily[d]["income"] - daily[d]["expense"]
-        movement = net + daily[d]["transfer"]
-        running += movement
-        daily_rows.append({"date": d, **daily[d], "net": net, "movement": movement, "running": running})
+    has_detail_filter = bool(grupo or subgrupo or tipo or status)
+    entries, expenses, transfer_in, transfer_out, group_totals, opening, daily_rows, period_end_balance = period_summary(db, txs, start, end, account_id, has_detail_filter)
     period_movement = entries + transfer_in - expenses - transfer_out
     group_rows = build_group_rows(group_totals, group_map)
     return templates.TemplateResponse(request, "cashflow_print.html", {
         "user": user, "transactions": txs, "start": start, "end": end,
         "entries": entries, "expenses": expenses, "transfer_in": transfer_in, "transfer_out": transfer_out,
         "result": entries-expenses, "period_movement": period_movement,
-        "opening": opening, "period_end_balance": opening+period_movement,
+        "opening": opening, "period_end_balance": period_end_balance,
+        "has_detail_filter": has_detail_filter, "selected_status": status or "", "status_label": STATUS_LABELS[status or ""],
+        "open_transfer_ids": {t.id for t in txs if is_open_transfer(db,t)},
         "bank_total": bank_total, "cash_total": cash_total, "consolidated": bank_total+cash_total,
         "group_map": group_map, "account_map": account_map, "daily_rows": daily_rows, "group_rows": group_rows,
-        "closing_lines": finance_lines(db,start,end,account_id,grupo,subgrupo,tipo),
-        "closing_pending": finance_pending(db,start,end,account_id,tipo),
+        "closing_lines": [] if status else finance_lines(db,start,end,account_id,grupo,subgrupo,tipo),
+        "closing_pending": [] if status else finance_pending(db,start,end,account_id,tipo),
     })
 
 
 @router.get("/admin/financeiro/lancamentos/novo", response_class=HTMLResponse)
-def cash_transaction_new(request: Request, tipo: Optional[str] = None, db: Session = Depends(get_db)):
+def cash_transaction_new(request: Request, tipo: Optional[str] = None, return_to: Optional[str] = None, db: Session = Depends(get_db)):
     user = require_admin(request, db)
     accounts, groups, _, _, _ = finance_context(db)
     group_map, parent_groups, _ = group_hierarchy(groups)
@@ -579,6 +618,7 @@ def cash_transaction_new(request: Request, tipo: Optional[str] = None, db: Sessi
         "user": user, "accounts": accounts, "groups": groups, "group_map": group_map,
         "parent_groups": parent_groups, "tx": None, "today": now_local().date(), "error": None,
         "initial_type": initial_type, "selected_parent_id": None, "selected_subgroup_id": None,
+        "return_to": safe_finance_return_url(return_to),
         "message": request.query_params.get("msg"),
     })
 
@@ -598,6 +638,7 @@ def cash_transaction_create(
     document_number: str = Form(""),
     notes: str = Form(""),
     save_action: str = Form("close"),
+    return_to: str = Form(""),
     db: Session = Depends(get_db),
 ):
     user = require_admin(request, db)
@@ -623,14 +664,15 @@ def cash_transaction_create(
             db.add(CashTransaction(transaction_date=d, description=description.strip(), transaction_type=transaction_type, amount=value, account_id=account_id, group_id=group.id if group else None, counterparty=counterparty.strip() or None, document_number=document_number.strip() or None, notes=notes.strip() or None, source="manual", created_by_user_id=user.id, reconciled=True))
         db.commit()
         if save_action == "new":
-            return RedirectResponse(f"/admin/financeiro/lancamentos/novo?tipo={transaction_type}&msg=Lançamento salvo. Cadastre o próximo.", 303)
-        return RedirectResponse("/admin/financeiro?msg=Lançamento salvo", 303)
+            return RedirectResponse("/admin/financeiro/lancamentos/novo?" + urlencode({"tipo": transaction_type, "msg": "Lançamento salvo. Cadastre o próximo.", "return_to": safe_finance_return_url(return_to)}), 303)
+        return RedirectResponse(safe_finance_return_url(return_to, "Lançamento salvo"), 303)
     except Exception as exc:
         db.rollback()
         return templates.TemplateResponse(request, "cash_transaction_form.html", {
             "user": user, "accounts": accounts, "groups": groups, "group_map": group_map,
             "parent_groups": parent_groups, "tx": None, "today": now_local().date(), "error": str(exc),
             "initial_type": transaction_type, "selected_parent_id": group_id, "selected_subgroup_id": subgroup_id,
+            "return_to": safe_finance_return_url(return_to),
         }, status_code=400)
 
 
@@ -685,7 +727,7 @@ def cash_transaction_edit(
 
 @router.post("/admin/financeiro/lancamentos/{tx_id}/classificar")
 def cash_transaction_classify(
-    tx_id: int, request: Request, subgroup_id: int = Form(...), group_id: Optional[int] = Form(None), db: Session = Depends(get_db)
+    tx_id: int, request: Request, subgroup_id: int = Form(...), group_id: Optional[int] = Form(None), return_to: str = Form(""), db: Session = Depends(get_db)
 ):
     require_admin(request, db)
     tx = db.get(CashTransaction, tx_id)
@@ -700,57 +742,114 @@ def cash_transaction_classify(
     tx.group_id = group.id; tx.reconciled = True
     remember_classification_rule(db, tx, group)
     db.commit()
-    return RedirectResponse("/admin/financeiro?msg=Lançamento classificado e regra lembrada para próximas importações", 303)
+    return RedirectResponse(safe_finance_return_url(return_to, "Lançamento classificado e regra lembrada para próximas importações"), 303)
+
+
+def is_open_transfer(db, tx):
+    if not tx or tx.transaction_type not in {"income", "expense", "transfer_in", "transfer_out"}:
+        return False
+    if not tx.transfer_ref:
+        return True
+    return not db.scalar(select(CashTransaction.id).where(
+        CashTransaction.transfer_ref == tx.transfer_ref, CashTransaction.id != tx.id).limit(1))
+
+
+def transfer_candidates(db, tx, days=3):
+    opposite = ["expense", "transfer_out"] if tx.transaction_type in {"income", "transfer_in"} else ["income", "transfer_in"]
+    candidates = db.scalars(select(CashTransaction).where(
+        CashTransaction.account_id != tx.account_id,
+        CashTransaction.transaction_type.in_(opposite),
+        CashTransaction.amount == tx.amount,
+        CashTransaction.transaction_date >= tx.transaction_date - timedelta(days=days),
+        CashTransaction.transaction_date <= tx.transaction_date + timedelta(days=days),
+    ).order_by(CashTransaction.transaction_date, CashTransaction.id)).all()
+    return [c for c in candidates if not c.transfer_ref or
+        (c.transfer_other_account_id == tx.account_id and is_open_transfer(db,c))]
+
+
+def pair_transfer(tx, other, group_id):
+    ref = tx.transfer_ref or uuid.uuid4().hex
+    for leg, peer in ((tx, other), (other, tx)):
+        leg.transaction_type = "transfer_in" if leg.transaction_type in {"income", "transfer_in"} else "transfer_out"
+        leg.group_id = group_id
+        leg.transfer_ref = ref
+        leg.transfer_other_account_id = peer.account_id
+        leg.reconciled = True
+
+
+def render_transfer(request, db, user, tx, return_to, error=None, status=200, selected=None, mode="wait"):
+    accounts = db.scalars(select(FinancialAccount).where(FinancialAccount.active.is_(True)).order_by(FinancialAccount.name)).all()
+    return templates.TemplateResponse(request, "cash_transfer_from_transaction.html", {
+        "user":user, "tx":tx, "accounts":accounts, "current_account":db.get(FinancialAccount,tx.account_id),
+        "error":error, "return_to":safe_finance_return_url(return_to),
+        "selected":selected or tx.transfer_other_account_id, "mode":mode,
+        "candidates":transfer_candidates(db,tx), "incoming":tx.transaction_type in {"income","transfer_in"},
+        "account_names":{a.id:a.name for a in accounts},
+    }, status_code=status)
 
 
 @router.get("/admin/financeiro/lancamentos/{tx_id}/transferencia", response_class=HTMLResponse)
-def cash_transaction_transfer_page(tx_id: int, request: Request, db: Session = Depends(get_db)):
+def cash_transaction_transfer_page(tx_id: int, request: Request, return_to: Optional[str] = None, db: Session = Depends(get_db)):
     user = require_admin(request, db)
     tx = db.get(CashTransaction, tx_id)
-    if not tx or tx.transfer_ref or tx.transaction_type not in {"income", "expense"}:
+    if not is_open_transfer(db,tx):
         raise HTTPException(404, "Lançamento não disponível para conversão em transferência")
-    accounts = db.scalars(select(FinancialAccount).where(FinancialAccount.active.is_(True)).order_by(FinancialAccount.name)).all()
-    current_account = db.get(FinancialAccount, tx.account_id)
-    return templates.TemplateResponse(request, "cash_transfer_from_transaction.html", {
-        "user": user, "tx": tx, "accounts": accounts, "current_account": current_account, "error": None
-    })
+    return render_transfer(request,db,user,tx,return_to)
 
 
 @router.post("/admin/financeiro/lancamentos/{tx_id}/transferencia", response_class=HTMLResponse)
-def cash_transaction_transfer_submit(tx_id: int, request: Request, other_account_id: int = Form(...), db: Session = Depends(get_db)):
+def cash_transaction_transfer_submit(tx_id: int, request: Request, other_account_id: int = Form(...),
+    transfer_mode: str = Form("wait"), counterpart_id: str = Form(""), return_to: str = Form(""), db: Session = Depends(get_db)):
     user = require_admin(request, db)
+    db.scalars(select(FinancialAccount).order_by(FinancialAccount.id).with_for_update()).all()
     tx = db.get(CashTransaction, tx_id)
-    if not tx or tx.transfer_ref or tx.transaction_type not in {"income", "expense"}:
+    if not is_open_transfer(db,tx):
         raise HTTPException(404, "Lançamento não disponível para conversão em transferência")
-    other = db.get(FinancialAccount, other_account_id)
-    if not other or not other.active or other.id == tx.account_id:
-        raise HTTPException(400, "Selecione outra conta financeira.")
-    transfer_group = db.scalar(select(CashGroup).where(CashGroup.name == "Transferências entre contas"))
-    ref = uuid.uuid4().hex
-    current_is_in = tx.transaction_type == "income"
-    tx.transaction_type = "transfer_in" if current_is_in else "transfer_out"
-    tx.group_id = transfer_group.id if transfer_group else None
-    tx.transfer_ref = ref
-    tx.reconciled = True
-    counterpart = CashTransaction(
-        transaction_date=tx.transaction_date,
-        description=tx.description,
-        transaction_type="transfer_out" if current_is_in else "transfer_in",
-        amount=tx.amount,
-        account_id=other.id,
-        group_id=transfer_group.id if transfer_group else None,
-        counterparty=tx.counterparty,
-        document_number=tx.document_number,
-        notes=f"Contrapartida automática da transferência do lançamento #{tx.id}. Será conciliada quando o extrato da outra conta for importado.",
-        source="transfer", transfer_ref=ref, reconciled=False, created_by_user_id=user.id,
-    )
-    db.add(counterpart)
-    db.commit()
-    return RedirectResponse("/admin/financeiro?msg=Transferência registrada entre as contas", 303)
+    try:
+        other = db.get(FinancialAccount, other_account_id)
+        if not other or not other.active or other.id == tx.account_id:
+            raise ValueError("Selecione outra conta financeira.")
+        if transfer_mode not in {"wait","create","link"}:
+            raise ValueError("Selecione como tratar a outra conta.")
+        candidates = [c for c in transfer_candidates(db,tx) if c.account_id == other.id]
+        transfer_group = db.scalar(select(CashGroup).where(CashGroup.name == "Transferências entre contas"))
+        gid=transfer_group.id if transfer_group else None
+        incoming=tx.transaction_type in {"income","transfer_in"}
+        if transfer_mode=="link":
+            peer=next((c for c in candidates if str(c.id)==counterpart_id),None)
+            if not peer:
+                raise ValueError("Escolha um lançamento existente com valor e sentido correspondentes na outra conta.")
+            if other.account_type=="bank" and peer.source!="bank_import":
+                raise ValueError("Para vincular um banco, escolha o movimento já importado do extrato.")
+            pair_transfer(tx,peer,gid)
+            msg="Transferência vinculada e conciliada sem criar lançamento."
+        else:
+            if transfer_mode=="wait" and other.account_type!="bank":
+                raise ValueError("O caixa físico não possui extrato. Crie a contrapartida ou vincule um lançamento existente.")
+            if transfer_mode=="create" and candidates:
+                raise ValueError("Há lançamento de mesmo valor e sentido na outra conta em até 3 dias. Confira e vincule o existente, ou aguarde o extrato. Nenhum lançamento criado.")
+            tx.transaction_type="transfer_in" if incoming else "transfer_out"
+            tx.group_id=gid; tx.transfer_ref=tx.transfer_ref or uuid.uuid4().hex
+            tx.transfer_other_account_id=other.id; tx.reconciled=False
+            if transfer_mode=="create":
+                peer=CashTransaction(transaction_date=tx.transaction_date,description=tx.description,
+                    transaction_type="transfer_out" if incoming else "transfer_in",amount=tx.amount,
+                    account_id=other.id,group_id=gid,counterparty=tx.counterparty,document_number=tx.document_number,
+                    notes=f"Contrapartida criada pelo lançamento #{tx.id}.",source="transfer",transfer_ref=tx.transfer_ref,
+                    transfer_other_account_id=tx.account_id,reconciled=other.account_type=="cash",created_by_user_id=user.id)
+                db.add(peer); tx.reconciled=True
+                msg="Contrapartida criada. Se for banco, aguarde a confirmação pelo extrato."
+            else:
+                msg="Transferência registrada. Aguardando contrapartida no extrato, sem criar lançamento na outra conta."
+        db.commit()
+        return RedirectResponse(safe_finance_return_url(return_to,msg),303)
+    except ValueError as exc:
+        db.rollback()
+        return render_transfer(request,db,user,tx,return_to,str(exc),400,other_account_id,transfer_mode)
 
 
 @router.post("/admin/financeiro/lancamentos/{tx_id}/excluir")
-def cash_transaction_delete(tx_id: int, request: Request, db: Session = Depends(get_db)):
+def cash_transaction_delete(tx_id: int, request: Request, return_to: str = Form(""), db: Session = Depends(get_db)):
     require_admin(request, db)
     tx = db.get(CashTransaction, tx_id)
     if not tx:
@@ -760,7 +859,7 @@ def cash_transaction_delete(tx_id: int, request: Request, db: Session = Depends(
     else:
         db.delete(tx)
     db.commit()
-    return RedirectResponse("/admin/financeiro?msg=Lançamento excluído", 303)
+    return RedirectResponse(safe_finance_return_url(return_to, "Lançamento excluído"), 303)
 
 
 @router.get("/admin/financeiro/grupos", response_class=HTMLResponse)
@@ -1088,6 +1187,24 @@ def classify_statement_item(profile: str, item: dict) -> dict:
 
 
 def link_pending_internal_transfers(db: Session) -> int:
+    waiting = db.scalars(select(CashTransaction).where(
+        CashTransaction.transfer_other_account_id.is_not(None), CashTransaction.transfer_ref.is_not(None),
+        CashTransaction.reconciled.is_(False),
+        CashTransaction.transaction_type.in_(["transfer_in", "transfer_out"]),
+    )).all()
+    waiting = [t for t in waiting if is_open_transfer(db,t)]
+    choices = {t.id:[c for c in transfer_candidates(db,t,days=0)
+        if c.account_id==t.transfer_other_account_id and c.source=="bank_import"] for t in waiting}
+    counts=Counter(c.id for cs in choices.values() for c in cs)
+    reserved=set(counts)
+    explicit_linked=0
+    for t in waiting:
+        cs=choices[t.id]
+        if len(cs)==1 and counts[cs[0].id]==1 and is_open_transfer(db,t) and is_open_transfer(db,cs[0]):
+            pair_transfer(t,cs[0],t.group_id)
+            explicit_linked+=1
+            db.flush()
+    db.flush()
     pending = db.scalars(
         select(CashTransaction).where(
             CashTransaction.source == "bank_import",
@@ -1095,8 +1212,8 @@ def link_pending_internal_transfers(db: Session) -> int:
             CashTransaction.transfer_ref.is_(None),
         ).order_by(CashTransaction.transaction_date, CashTransaction.id)
     ).all()
-    linked = 0
-    used = set()
+    linked = explicit_linked
+    used = reserved
     for tx in pending:
         if tx.id in used:
             continue
@@ -1112,11 +1229,12 @@ def link_pending_internal_transfers(db: Session) -> int:
         ]
         if len(candidates) == 1:
             other = candidates[0]
-            ref = uuid.uuid4().hex
-            tx.transfer_ref = ref
-            other.transfer_ref = ref
-            tx.reconciled = True
-            other.reconciled = True
+            reverse = [p for p in pending if p.id not in used and p.account_id != other.account_id
+                and p.transaction_type == tx.transaction_type and p.transaction_date == other.transaction_date
+                and Decimal(p.amount or 0) == Decimal(other.amount or 0)]
+            if len(reverse) != 1:
+                continue
+            pair_transfer(tx,other,tx.group_id)
             used.update({tx.id, other.id})
             linked += 1
     return linked
