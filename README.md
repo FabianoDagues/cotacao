@@ -135,3 +135,5 @@ Correção da conferência de sobreposição do C6. Veja README_ATUALIZACAO_V7_1
 
 ## V7.12
 Veja README_ATUALIZACAO_V7_12.md: baixa rápida, setores, usuários, catálogo e relatório.
+
+V7.20: veja README_ATUALIZACAO_V7_20.md.

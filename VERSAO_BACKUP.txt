@@ -1,2 +1,1 @@
-Sistema de Cotação V7.19 — OFX, Sicoob PDF e reinicialização controlada
-Base V7.18
+Sistema de Cotação V7.20

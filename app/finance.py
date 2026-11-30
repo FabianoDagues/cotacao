@@ -24,7 +24,7 @@ from openpyxl import load_workbook
 
 from .db import get_db, SessionLocal
 from .bank_pdf import read_pdf, PDF_IMPORT_VERSION
-from .bank_ofx import read_ofx
+from .bank_ofx import read_ofx, confirm_manual_balances
 from .security import verify_password
 from .closing import finance_lines, finance_pending
 from .models import (
@@ -1368,7 +1368,7 @@ def plan_ofx_import(db, account, rows, info):
     for r,k in zip(rows,keys):
         t=existing.get(k)
         if t:
-            if t.account_id!=account.id or t.transaction_date!=r["date"] or tx_sign(t.transaction_type)*Decimal(t.amount)!=r["signed_amount"]:
+            if t.account_id!=account.id or t.transaction_date!=r["date"] or tx_sign(t.transaction_type)*Decimal(t.amount)!=r["signed_amount"] or (raw(t).get("identity") and raw(t)["identity"]!=statement_identity(r)):
                 raise ValueError(f'OFX: FITID já registrado com data ou valor diferente ({r["date"]:%d/%m/%Y}). Nenhum lançamento gravado.')
             matched.add(t.id)
         elif (r["date"],r["signed_amount"]) in manual_keys:
@@ -1487,7 +1487,7 @@ def bank_reset_backup(reset_id:int,request:Request,db:Session=Depends(get_db)):
 
 
 @router.post("/admin/financeiro/importar", response_class=HTMLResponse)
-async def bank_import_submit(request:Request, account_id:int=Form(...), statement:UploadFile=File(...), pdf_password:str=Form(""), mode:str=Form("import"), db:Session=Depends(get_db)):
+async def bank_import_submit(request:Request, account_id:int=Form(...), statement:UploadFile=File(...), pdf_password:str=Form(""), mode:str=Form("import"), ofx_start:str=Form(""), ofx_opening:str=Form(""), ofx_closing:str=Form(""), accept_partial:str=Form(""), db:Session=Depends(get_db)):
     user=require_admin(request,db)
     content=await statement.read(12*1024*1024+1); file_hash=hashlib.sha256(content).hexdigest()
     # Serialize imports for the same financial account on PostgreSQL.
@@ -1507,17 +1507,36 @@ async def bank_import_submit(request:Request, account_id:int=Form(...), statemen
         file_profile=pdf_info["profile"]
         if account_profile!=file_profile: raise ValueError("Banco do arquivo não corresponde à conta selecionada. Confira o cadastro.")
         def account_digits(v): return re.sub(r"\D","",str(v or "")).lstrip("0")
-        if not account_digits(account.account_number) or account_digits(account.account_number)!=account_digits(pdf_info["account"]):
+        file_account=account_digits(pdf_info["account"])
+        configured=account_digits(account.account_number)
+        # Itaú OFX can concatenate agency and account (including check digit).
+        if fmt=="ofx" and file_profile=="itau" and account.agency and not pdf_info.get("agency"):
+            agency_prefix=account_digits(account.agency)
+            if agency_prefix and file_account.startswith(agency_prefix) and account_digits(file_account[len(agency_prefix):])==configured:
+                file_account=configured
+        if not configured or configured!=file_account:
             raise ValueError("Número da conta do extrato não confere. Cadastre o número com o dígito em Contas.")
         if account.agency and pdf_info.get("agency") and account_digits(account.agency)!=account_digits(pdf_info["agency"]):
             raise ValueError("Agência/cooperativa do extrato não confere com o cadastro.")
         rows=pdf_info["rows"]; profile=file_profile
+        credits=sum((r["signed_amount"] for r in rows if r["signed_amount"]>0),Decimal("0"))
+        debits=-sum((r["signed_amount"] for r in rows if r["signed_amount"]<0),Decimal("0"))
+        notice=""
+        if pdf_info.get("partial"):
+            notice=f' ATENÇÃO: Itaú: saldo diário confirmado até {pdf_info["last"]:%d/%m/%Y}, R$ {pdf_info["closing"]:.2f}; o LEDGERBAL de {pdf_info["reported_ledger_date"]:%d/%m/%Y} informa R$ {pdf_info["reported_ledger"]:.2f}. Diferença R$ {pdf_info["reported_ledger"]-pdf_info["closing"]:.2f}. Somente o trecho conferido poderá ser importado; confira os dias restantes. {pdf_info["ignored_balances"]} linhas de saldo não são lançamentos.'
+        if pdf_info.get("needs_manual_balances"):
+            if mode=="validate" and not any((ofx_start,ofx_opening,ofx_closing)):
+                msg=f'C6: leitura estrutural sem gravação: {len(rows)} movimentos de {pdf_info["start"]:%d/%m/%Y} a {pdf_info["end"]:%d/%m/%Y}; entradas R$ {credits:.2f}; saídas R$ {debits:.2f}; movimento líquido R$ {credits-debits:.2f}. OFX não contém saldo contábil. Informe a data inicial exportada e os saldos anterior/final reais para validar. NÃO reinicie a conta antes da conferência.'
+                db.rollback(); return render_bank_import(request,db,user,message=msg)
+            pdf_info=confirm_manual_balances(pdf_info,ofx_start,ofx_opening,ofx_closing)
+            notice=' C6: saldos fornecidos pelo administrador e conferidos aritmeticamente; não constam no OFX. Confira-os no aplicativo do banco.'
         if mode=="validate":
-            credits=sum((r["signed_amount"] for r in rows if r["signed_amount"]>0),Decimal("0"))
-            debits=-sum((r["signed_amount"] for r in rows if r["signed_amount"]<0),Decimal("0"))
-            msg=f'Validação do arquivo sem gravação e sem comparar o histórico: {fmt.upper()} {BANK_PROFILE_LABELS[profile]}, {pdf_info["start"]:%d/%m/%Y} a {pdf_info["end"]:%d/%m/%Y}; {len(rows)} movimentos; entradas R$ {credits:.2f}; saídas R$ {debits:.2f}; saldo inicial {"inferido" if fmt=="ofx" else "informado"} R$ {pdf_info["opening"]:.2f}; saldo contábil R$ {pdf_info["closing"]:.2f} em {pdf_info["last"]:%d/%m/%Y}. Compare com o extrato original. Esta validação não garante a conciliação com o histórico do sistema.'
+            source="informado manualmente" if pdf_info.get("manual_balance") else ("inferido" if fmt=="ofx" and profile!="itau" else "informado")
+            msg=f'Validação sem gravação e sem comparar o histórico: {fmt.upper()} {BANK_PROFILE_LABELS[profile]}, {pdf_info["start"]:%d/%m/%Y} a {pdf_info["end"]:%d/%m/%Y}; {len(rows)} movimentos; entradas R$ {credits:.2f}; saídas R$ {debits:.2f}; saldo inicial ({source}) R$ {pdf_info["opening"]:.2f}; saldo de referência R$ {pdf_info["closing"]:.2f} em {pdf_info["last"]:%d/%m/%Y}.'+notice+' Compare com o extrato original antes de limpar. Esta validação não garante a conciliação com o histórico.'
             db.rollback(); return render_bank_import(request,db,user,message=msg)
         if mode not in {"preview","import"}: raise ValueError("Operação inválida.")
+        if pdf_info.get("partial") and accept_partial!="1":
+            raise ValueError(notice+' Marque a confirmação de importação parcial do Itaú para prosseguir.')
         reset=db.scalar(select(BankImportReset).where(BankImportReset.account_id==account.id,BankImportReset.awaiting_opening.is_(True)).order_by(BankImportReset.id.desc()).limit(1))
         if reset and pdf_info["start"]!=reset.start_date:
             raise ValueError(f'Primeira importação após limpeza deve começar em {reset.start_date:%d/%m/%Y}.')
@@ -1542,11 +1561,11 @@ async def bank_import_submit(request:Request, account_id:int=Form(...), statemen
             n=sum(not duplicate for _,_,duplicate in plan)
             msg=f"Conferência sem gravação: {len(rows)} movimentos; {n} ainda não encontrados no sistema; {len(rows)-n} já importados."
             if pdf_info:
-                msg+=f" {fmt.upper()} {BANK_PROFILE_LABELS[file_profile]}: saldo projetado R$ {projected:.2f}; saldo inicial R$ {pdf_info['opening']:.2f}; último saldo contábil informado em {pdf_info['last']:%d/%m/%Y}: R$ {pdf_info['closing']:.2f}."
+                msg+=f" {fmt.upper()} {BANK_PROFILE_LABELS[file_profile]}: saldo projetado R$ {projected:.2f}; saldo inicial R$ {pdf_info['opening']:.2f}; saldo de referência em {pdf_info['last']:%d/%m/%Y}: R$ {pdf_info['closing']:.2f}."
                 if pdf_info.get("pending_count"):
                     msg+=f" {pdf_info['pending_count']} movimento(s) com processamento posterior ao período (até {pdf_info['pending_until']:%d/%m/%Y}); serão registrados na data da transação. Saldo calculado até {pdf_info['end']:%d/%m/%Y}: R$ {pdf_info['projected_closing']:.2f}, provisório, sem confirmação contábil do banco."
             db.rollback()
-            return render_bank_import(request,db,user,message=msg+" Se estiver correto, selecione novamente o arquivo e clique em Importar.")
+            return render_bank_import(request,db,user,message=msg+notice+" Se estiver correto, selecione novamente o arquivo, repita as confirmações necessárias e clique em Importar.")
         groups_by_name={g.name:g for g in db.scalars(select(CashGroup)).all()}
         batch=BankStatementImport(
             financial_account_id=account.id,
@@ -1570,6 +1589,8 @@ async def bank_import_submit(request:Request, account_id:int=Form(...), statemen
 
             raw_payload={"profile":profile,"format":fmt,"fitid":item.get("fitid"),"identity":statement_identity(item),"tax_id":item.get("tax_id"),"row":item["raw"],"accounting_date":item.get("accounting_date")}
 
+            if pdf_info.get("manual_balance"):
+                raw_payload["manual_balance_reference"]={"start":str(pdf_info["start"]),"opening":str(pdf_info["opening"]),"end":str(pdf_info["last"]),"closing":str(pdf_info["closing"])}
             # Se uma transferência foi criada manualmente pelo outro lado, concilia em vez de duplicar.
             synthetic=synthetic_transfer_match(db, account.id, item)
             if synthetic:
@@ -1621,7 +1642,7 @@ async def bank_import_submit(request:Request, account_id:int=Form(...), statemen
         if pdf_info:
             last_balance=pdf_info["closing"]; last_balance_date=pdf_info["last"]
         if last_balance is not None:
-            if account.last_statement_date is None or last_balance_date>=account.last_statement_date:
+            if not pdf_info.get("manual_balance") and (account.last_statement_date is None or last_balance_date>=account.last_statement_date):
                 account.last_statement_balance=last_balance; account.last_statement_date=last_balance_date
             if anchor:
                 account.opening_balance=pdf_info["opening"]
@@ -1646,7 +1667,7 @@ async def bank_import_submit(request:Request, account_id:int=Form(...), statemen
             msg+=f"; {pdf_info['pending_count']} movimento(s) do arquivo com processamento posterior ao período. Último saldo contábil informado: {pdf_info['last']:%d/%m/%Y}, R$ {pdf_info['closing']:.2f}. Saldo calculado até {pdf_info['end']:%d/%m/%Y}: R$ {pdf_info['projected_closing']:.2f} (provisório; confira após o processamento)."
         if pdf_info and difference:
             msg+="; atenção: saldo registrado difere do saldo do extrato. Confira o saldo inicial e lançamentos anteriores; nenhum ajuste artificial foi criado."
-        return RedirectResponse("/admin/financeiro/importar?"+urlencode({"msg":msg}),303)
+        return RedirectResponse("/admin/financeiro/importar?"+urlencode({"msg":msg+notice}),303)
     except Exception as exc:
         db.rollback()
         return render_bank_import(request,db,user,error=(str(exc) if isinstance(exc,ValueError) else "Não foi possível concluir a importação. Nenhum lançamento foi gravado.") + f" [Importador bancário V{PDF_IMPORT_VERSION}]")
