@@ -1,0 +1,16 @@
+{% extends 'base.html' %}
+{% block title %}Posto de trabalho · V7.25{% endblock %}
+{% block content %}
+<div class="card narrow" style="margin: 8vh auto 0; max-width:430px">
+  <h1>Acesso ao posto de trabalho</h1>
+  <p class="muted">{{ station }} · V7.25</p>
+  {% if expired %}<div class="info">Posto bloqueado automaticamente. Entre novamente.</div>{% endif %}
+  {% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
+  <form method="post" action="/posto" class="stack" autocomplete="off">
+    <label>Senha pessoal<input name="password" type="password" maxlength="256" autofocus required autocomplete="off" style="font-size:1.4rem;min-height:52px"></label>
+    <button type="submit" class="primary" style="min-height:48px">Entrar</button>
+  </form>
+  <p class="muted">O sistema identifica o colaborador pela senha. Após salvar uma baixa, o posto volta ao login em 1 minuto, salvo se outra baixa for registrada. Antes da primeira baixa, bloqueio após 1 minuto sem atividade.</p>
+  <p><a href="/login">Acesso administrativo / fornecedor</a></p>
+</div>
+{% endblock %}

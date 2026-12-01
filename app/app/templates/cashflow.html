@@ -1,0 +1,172 @@
+{% extends "base.html" %}
+{% block title %}Fluxo de Caixa{% endblock %}
+{% block content %}
+<div class="finance-desktop">
+  <div class="finance-titlebar">
+    <div>
+      <h1>Fluxo de caixa</h1>
+      <p class="muted">Controle de bancos, caixa físico, lançamentos, transferências e conciliação. · V7.22</p>
+    </div>
+    <div class="finance-toolbar">
+      <a class="button primary" href="/admin/financeiro/lancamentos/novo?return_to={{return_to_encoded}}">+ Novo lançamento</a>
+      <a class="button" href="/admin/financeiro/lancamentos/novo?tipo=transfer&amp;return_to={{return_to_encoded}}">↔ Transferência</a>
+      <a class="button" href="/admin/financeiro/importar">Importar extrato</a>
+      <a class="button" href="/admin/financeiro/contas">Contas</a>
+      <a class="button" href="/admin/financeiro/grupos">Plano de contas</a>
+      <a class="button" href="/admin/baixas/fechamento">Fechamento de baixas</a>
+    </div>
+  </div>
+
+  {% if reset_accounts %}<div class="alert"><strong>Saldo provisório:</strong> reimportação pendente em {{reset_accounts|join(", ")}}. <a href="/admin/financeiro/importar/reiniciar">Acompanhar reinicialização</a>.</div>{% endif %}
+  {% if message %}<div class="success">{{ message }}</div>{% endif %}
+
+  <section class="finance-filter-box">
+    <div class="finance-box-title">
+      <div><strong>Filtros</strong><span class="muted">Selecione o período e refine os lançamentos.</span></div>
+      <div class="finance-quick-periods">
+        <a class="button compact" href="{{today_url}}">Hoje</a>
+        <a class="button compact" href="{{last7_url}}">7 dias</a>
+        <a class="button compact" href="{{month_url}}">Mês atual</a>
+      </div>
+    </div>
+    <form method="get" class="desktop-filter-grid" id="cash-filter">
+      <label>Data inicial<input type="date" name="inicio" value="{{ start.isoformat() }}"></label>
+      <label>Data final<input type="date" name="fim" value="{{ end.isoformat() }}"></label>
+      <label>Conta
+        <select name="conta"><option value="">Todas as contas</option>{% for a in accounts %}<option value="{{a.id}}" {% if selected_account==a.id %}selected{% endif %}>{{a.name}}</option>{% endfor %}</select>
+      </label>
+      <label>Categoria
+        <select name="categoria"><option value="">Todas as categorias</option>{% for p in parent_groups if p.active and p.nature!='transfer' %}<option value="g:{{p.id}}" {% if selected_category=='g:' ~ p.id %}selected{% endif %}>{{p.name}} — todos</option>{% for g in groups if g.active and g.parent_id==p.id %}<option value="s:{{g.id}}" {% if selected_category=='s:' ~ g.id %}selected{% endif %}>&nbsp;&nbsp;↳ {{g.name}}</option>{% endfor %}{% endfor %}</select>
+      </label>
+      <label>Tipo
+        <select name="tipo"><option value="">Todos</option><option value="income" {% if selected_type=='income' %}selected{% endif %}>Entrada</option><option value="expense" {% if selected_type=='expense' %}selected{% endif %}>Saída</option><option value="transfer" {% if selected_type=='transfer' %}selected{% endif %}>Transferência</option></select>
+      </label>
+      <label>Status
+        <select name="status"><option value="">Todos</option><option value="conciliado" {% if selected_status=='conciliado' %}selected{% endif %}>Conciliados</option><option value="pendente" {% if selected_status=='pendente' %}selected{% endif %}>Pendentes</option><option value="aguardando" {% if selected_status=='aguardando' %}selected{% endif %}>Aguardando contrapartida</option></select>
+      </label>
+      <div class="desktop-filter-actions">
+        <button class="primary" type="submit">Filtrar</button>
+        <a class="button" href="/admin/financeiro">Limpar</a>
+        <a class="button" href="{{print_url}}">Imprimir</a>
+      </div>
+    </form>
+  </section>
+
+  <div class="finance-summary-strip">
+    <div class="finance-summary-card"><span>Saldo bancário</span><strong>R$ {{ '%.2f'|format(bank_total)|replace('.', ',') }}</strong></div>
+    <div class="finance-summary-card"><span>Caixa físico</span><strong>R$ {{ '%.2f'|format(cash_total)|replace('.', ',') }}</strong></div>
+    <div class="finance-summary-card accent"><span>Saldo consolidado</span><strong>R$ {{ '%.2f'|format(consolidated)|replace('.', ',') }}</strong></div>
+    <div class="finance-summary-card income"><span>Receitas</span><strong>R$ {{ '%.2f'|format(entries)|replace('.', ',') }}</strong></div>
+    <div class="finance-summary-card expense"><span>Despesas</span><strong>R$ {{ '%.2f'|format(expenses)|replace('.', ',') }}</strong></div>
+    <div class="finance-summary-card"><span>Transf. recebidas</span><strong class="positive">R$ {{ '%.2f'|format(transfer_in)|replace('.', ',') }}</strong></div>
+    <div class="finance-summary-card"><span>Transf. enviadas</span><strong class="negative">R$ {{ '%.2f'|format(transfer_out)|replace('.', ',') }}</strong></div>
+    <div class="finance-summary-card"><span>Resultado</span><strong class="{{ 'positive' if result >= 0 else 'negative' }}">R$ {{ '%.2f'|format(result)|replace('.', ',') }}</strong></div>
+  </div>
+  <div class="finance-transfer-note muted">Receitas e despesas não incluem transferências internas. Enquanto uma contrapartida estiver aguardando o extrato, o saldo consolidado pode ficar temporariamente diferente.</div>
+
+  {% if has_detail_filter %}<p class="muted">Totais de movimentação refletem os filtros ativos. Os saldos das contas e o saldo acumulado incluem todos os movimentos, inclusive os ocultados pelos filtros.</p>{% endif %}
+  {% include "closing_finance_rows.html" %}
+  <section class="finance-grid-panel" id="lancamentos">
+    <div class="finance-grid-head">
+      <div>
+        <h2>Lançamentos</h2>
+        <span class="muted">{{ transactions|length }} registro(s) no período de {{start.strftime('%d/%m/%Y')}} a {{end.strftime('%d/%m/%Y')}}.</span>
+      </div>
+      <div class="finance-grid-tools">
+        <input type="search" id="grid-search" placeholder="Buscar na grade..." autocomplete="off">
+        <a class="button compact" href="#saldos">Saldos</a>
+        <a class="button compact" href="#diario">Resumo diário</a>
+        <a class="button compact" href="#categorias">Categorias</a>
+      </div>
+    </div>
+    <div class="desktop-grid-wrap">
+      <table class="desktop-data-grid" id="cash-grid">
+        <thead><tr>
+          <th class="col-date">Data</th>
+          <th class="col-account">Conta</th>
+          <th class="col-description">Histórico / descrição</th>
+          <th class="col-category">Categoria</th>
+          <th class="col-type">Tipo</th>
+          <th class="col-money">Entrada</th>
+          <th class="col-money">Saída</th>
+          <th class="col-source">Origem</th>
+          <th class="col-status">Status</th>
+          <th class="col-actions">Ações</th>
+        </tr></thead>
+        <tbody>
+        {% for tx in transactions %}
+          {% set cg = group_map.get(tx.group_id) if tx.group_id else None %}
+          {% set pg = group_map.get(cg.parent_id) if cg and cg.parent_id else cg %}
+          {% set sg = cg if cg and cg.parent_id else None %}
+          <tr class="cash-grid-row" data-search="{{tx.transaction_date.strftime('%d/%m/%Y')}} {{account_map[tx.account_id].name if tx.account_id in account_map else ''}} {{tx.description}} {{tx.counterparty or ''}} {{pg.name if pg else ''}} {{sg.name if sg else ''}}">
+            <td>{{tx.transaction_date.strftime('%d/%m/%Y')}}</td>
+            <td><strong>{{account_map[tx.account_id].name if tx.account_id in account_map else '-'}}</strong></td>
+            <td><div class="grid-description">{{tx.description}}</div>{% if tx.counterparty %}<div class="grid-subtext">{{tx.counterparty}}</div>{% endif %}{% if tx.document_number %}<div class="grid-subtext">Doc. {{tx.document_number}}</div>{% endif %}</td>
+            <td>{% if pg %}<div class="grid-category"><span>{{pg.name}}</span>{% if sg %}<strong>{{sg.name}}</strong>{% endif %}</div>{% else %}<span class="badge pending">A classificar</span>{% endif %}</td>
+            <td><span class="tx-type tx-{{tx.transaction_type}}">{{ {'income':'Entrada','expense':'Saída','transfer_in':'Transf. entrada','transfer_out':'Transf. saída'}.get(tx.transaction_type,tx.transaction_type) }}</span></td>
+            <td class="money positive">{% if tx.transaction_type in ['income','transfer_in'] %}R$ {{'%.2f'|format(tx.amount)|replace('.', ',')}}{% else %}-{% endif %}</td>
+            <td class="money negative">{% if tx.transaction_type in ['expense','transfer_out'] %}R$ {{'%.2f'|format(tx.amount)|replace('.', ',')}}{% else %}-{% endif %}</td>
+            <td>{{'Extrato' if tx.source=='bank_import' else ('Transferência' if tx.source=='transfer' else 'Manual')}}</td>
+            <td>{% if tx.transfer_ref and tx.id in open_transfer_ids and tx.transfer_other_account_id %}<span class="badge pending">Aguardando contrapartida</span><div class="grid-subtext">{{account_map[tx.transfer_other_account_id].name if tx.transfer_other_account_id in account_map else 'Outra conta'}}</div>{% elif tx.reconciled %}<span class="badge open">Conciliado</span>{% else %}<span class="badge pending">Pendente</span>{% endif %}</td>
+            <td>
+              <div class="grid-action-buttons">
+                {% if not tx.transfer_ref %}<a class="button compact" href="/admin/financeiro/lancamentos/{{tx.id}}/editar?return_to={{return_to_encoded}}">Editar</a>{% endif %}
+                {% if tx.id in open_transfer_ids and tx.transaction_type in ['income','expense','transfer_in','transfer_out'] %}<a class="button compact" href="/admin/financeiro/lancamentos/{{tx.id}}/transferencia?return_to={{return_to_encoded}}">{{'Conciliar' if tx.transaction_type in ['transfer_in','transfer_out'] else 'Transferência'}}</a>{% endif %}
+                {% if not tx.reconciled and tx.transaction_type in ['income','expense'] %}
+                  <details class="classify-popover"><summary>Classificar</summary><form method="post" action="/admin/financeiro/lancamentos/{{tx.id}}/classificar"><input type="hidden" name="return_to" value="{{return_to}}"><select name="subgroup_id" required><option value="">Categoria...</option>{% for p in parent_groups if p.active and p.nature==tx.transaction_type %}<optgroup label="{{p.name}}">{% for g in groups if g.active and g.parent_id==p.id %}<option value="{{g.id}}">{{g.name}}</option>{% endfor %}</optgroup>{% endfor %}</select><button class="primary compact">Aplicar</button></form></details>
+                {% endif %}
+                <form method="post" action="/admin/financeiro/lancamentos/{{tx.id}}/excluir" onsubmit="return confirm('Excluir este lançamento?')"><input type="hidden" name="return_to" value="{{return_to}}"><button class="danger compact">Excluir</button></form>
+              </div>
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="10" class="muted">Nenhum lançamento encontrado.</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="finance-lower-grid" id="saldos">
+    <section class="finance-grid-panel">
+      <div class="finance-grid-head"><div><h2>Saldos por conta</h2><span class="muted">Posição financeira atual.</span></div></div>
+      <div class="table-wrap"><table><thead><tr><th>Conta</th><th>Tipo</th><th>Saldo</th><th>Último extrato</th></tr></thead><tbody>
+        {% for a in accounts %}<tr><td><strong>{{a.name}}</strong>{% if a.bank_name %}<div class="grid-subtext">{{a.bank_name}}</div>{% endif %}</td><td>{{'Banco' if a.account_type=='bank' else 'Caixa'}}</td><td class="money"><strong>R$ {{'%.2f'|format(balances[a.id])|replace('.', ',')}}</strong></td><td>{% if a.last_statement_date %}{{a.last_statement_date.strftime('%d/%m/%Y')}}<div class="grid-subtext">Informado: R$ {{'%.2f'|format(a.last_statement_balance)|replace('.', ',')}}</div>{% else %}-{% endif %}</td></tr>{% endfor %}
+      </tbody></table></div>
+    </section>
+    <section class="finance-grid-panel">
+      <div class="finance-grid-head"><div><h2>Resumo do período</h2><span class="muted">Resultado separado da movimentação que altera o saldo da conta.</span></div></div>
+      <div class="finance-period-summary">
+        <div><span>Saldo inicial</span><strong>R$ {{'%.2f'|format(opening)|replace('.', ',')}}</strong></div>
+        <div><span>Receitas</span><strong class="positive">R$ {{'%.2f'|format(entries)|replace('.', ',')}}</strong></div>
+        <div><span>Despesas</span><strong class="negative">R$ {{'%.2f'|format(expenses)|replace('.', ',')}}</strong></div>
+        <div><span>Transf. recebidas</span><strong class="positive">R$ {{'%.2f'|format(transfer_in)|replace('.', ',')}}</strong></div>
+        <div><span>Transf. enviadas</span><strong class="negative">R$ {{'%.2f'|format(transfer_out)|replace('.', ',')}}</strong></div>
+        <div><span>Movimento líquido</span><strong class="{{ 'positive' if period_movement >= 0 else 'negative' }}">R$ {{'%.2f'|format(period_movement)|replace('.', ',')}}</strong></div>
+        <div><span>Saldo final real</span><strong>R$ {{'%.2f'|format(period_end_balance)|replace('.', ',')}}</strong></div>
+      </div>
+    </section>
+  </div>
+
+  <section class="finance-grid-panel" id="diario">
+    <div class="finance-grid-head"><div><h2>Resumo diário</h2><span class="muted">Resultado e saldo acumulado por data.</span></div></div>
+    <div class="table-wrap"><table><thead><tr><th>Data</th><th>Receitas</th><th>Despesas</th><th>Transferências</th><th>Resultado</th><th>Movimento do saldo</th><th>Saldo acumulado real</th></tr></thead><tbody>{% for r in daily_rows %}<tr><td>{{r.date.strftime('%d/%m/%Y')}}</td><td class="money positive">R$ {{'%.2f'|format(r.income)|replace('.', ',')}}</td><td class="money negative">R$ {{'%.2f'|format(r.expense)|replace('.', ',')}}</td><td class="money {{ 'positive' if r.transfer >= 0 else 'negative' }}">R$ {{'%.2f'|format(r.transfer)|replace('.', ',')}}</td><td class="money">R$ {{'%.2f'|format(r.net)|replace('.', ',')}}</td><td class="money {{ 'positive' if r.movement >= 0 else 'negative' }}">R$ {{'%.2f'|format(r.movement)|replace('.', ',')}}</td><td class="money"><strong>R$ {{'%.2f'|format(r.running)|replace('.', ',')}}</strong></td></tr>{% else %}<tr><td colspan="7" class="muted">Sem movimentação no período.</td></tr>{% endfor %}</tbody></table></div>
+  </section>
+
+  <section class="finance-grid-panel" id="categorias">
+    <div class="finance-grid-head"><div><h2>Totais por categoria</h2><span class="muted">Grupo e subgrupo dos lançamentos filtrados.</span></div></div>
+    <div class="table-wrap"><table><thead><tr><th>Grupo</th><th>Subgrupo</th><th>Natureza</th><th>Entradas</th><th>Saídas</th><th>Líquido</th></tr></thead><tbody>{% for r in group_rows %}<tr><td>{{r.group.name if r.group else '-'}}</td><td><strong>{{r.subgroup.name if r.subgroup else '-'}}</strong></td><td>{{'Entrada' if r.group and r.group.nature=='income' else 'Saída'}}</td><td class="money">R$ {{'%.2f'|format(r.income)|replace('.', ',')}}</td><td class="money">R$ {{'%.2f'|format(r.expense)|replace('.', ',')}}</td><td class="money">R$ {{'%.2f'|format(r.net)|replace('.', ',')}}</td></tr>{% else %}<tr><td colspan="6" class="muted">Sem categorias movimentadas.</td></tr>{% endfor %}</tbody></table></div>
+  </section>
+</div>
+<script>
+(function(){
+  const search=document.getElementById('grid-search');
+  if(!search) return;
+  const rows=Array.from(document.querySelectorAll('#cash-grid .cash-grid-row'));
+  search.addEventListener('input',()=>{
+    const q=search.value.trim().toLocaleLowerCase('pt-BR');
+    rows.forEach(row=>{ row.style.display=!q || (row.dataset.search||'').toLocaleLowerCase('pt-BR').includes(q) ? '' : 'none'; });
+  });
+})();
+</script>
+{% endblock %}

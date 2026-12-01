@@ -1,0 +1,15 @@
+{% extends 'base.html' %}{% block title %}Usuários internos{% endblock %}{% block content %}
+<div class="page-head"><div><h1>Usuários internos</h1><p class="muted">V7.25 · Cadastro de colaboradores por CPF. No posto autorizado, digite somente a senha pessoal.</p></div></div>
+{% if error %}<div class="alert" role="alert">{{error}}</div>{% endif %}
+<div class="card"><h2>Novo colaborador</h2><form class="admin-record" method="post">
+<label>Nome<input required name="name" maxlength="120"></label>
+<label>CPF<input required name="cpf" inputmode="numeric" maxlength="14" placeholder="000.000.000-00" autocomplete="off"></label>
+<label>Setor<select required name="department_id"><option value="">Selecione</option>{% for d in departments if d.active %}<option value="{{d.id}}">{{d.name}}</option>{% endfor %}</select></label>
+<label>Senha pessoal<input required type="password" name="password" minlength="8" maxlength="256" autocomplete="new-password"></label>
+<button class="primary">Cadastrar usuário</button></form><p class="muted">A senha é exclusiva de cada colaborador e permite entrar diretamente no registro de baixas. Não use CPF como senha.</p></div>
+<div class="card"><h2>Usuários cadastrados</h2>{% for u in users %}<form method="post" class="admin-record"><input type="hidden" name="user_id" value="{{u.id}}">
+<label>Nome · {{'Administrador' if u.role == 'admin' else 'Colaborador'}}<input name="name" required maxlength="120" value="{{u.name}}" {% if u.role=='admin' %}readonly{% endif %}></label>
+{% if u.role=='admin' %}<label>E-mail administrativo<input type="email" value="{{u.email}}" readonly></label>{% else %}<label>CPF{% if not u.cpf %} · Pendente de cadastro{% endif %}<input name="cpf" required inputmode="numeric" maxlength="14" value="{{u.cpf or ''}}" placeholder="000.000.000-00" autocomplete="off"></label>{% endif %}
+<label>Setor<select name="department_id"><option value="">Sem setor</option>{% for d in departments %}<option value="{{d.id}}" {% if u.department_id==d.id %}selected{% endif %}>{{d.name}}{{' (inativo)' if not d.active else ''}}</option>{% endfor %}</select></label>
+{% if u.role=='employee' %}<label>Situação<select name="active"><option value="1" {% if u.active %}selected{% endif %}>Ativo</option><option value="0" {% if not u.active %}selected{% endif %}>Inativo</option></select></label><label>Nova senha pessoal<input name="password" type="password" minlength="8" maxlength="256" autocomplete="new-password" placeholder="Manter senha atual"></label>{% endif %}
+<button>Salvar vínculo / dados</button></form>{% endfor %}</div><p class="muted">Colaboradores têm acesso somente ao registro de baixas e ao próprio histórico. Fornecedores e administradores continuam separados. Usuários anteriores preservam seus registros e podem ter o CPF preenchido neste cadastro.</p>{% endblock %}
