@@ -4,6 +4,7 @@ import os
 import unicodedata
 import hashlib
 import secrets
+import re
 from datetime import datetime, timedelta, date
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Request, Depends, Form, UploadFile, File, HTTPException
-from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse, JSONResponse
 from fastapi.exception_handlers import http_exception_handler
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.staticfiles import StaticFiles
@@ -29,9 +30,12 @@ from .security import hash_password, verify_password
 from .finance import router as finance_router, seed_finance_defaults
 from .closing import router as closing_router, start_worker, stop_worker, group_options
 from .catalog_pdf import import_product_pdf
+from .models import Workstation
+from . import workstation as ws
 
 BASE_DIR = Path(__file__).resolve().parent
 app = FastAPI(title="Sistema de Cotação")
+app.middleware("http")(ws.workstation_guard)
 app.add_middleware(SessionMiddleware, secret_key=os.getenv("SECRET_KEY", "troque-esta-chave-em-producao"), https_only=os.getenv("COOKIE_SECURE", "0") == "1")
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 templates = Jinja2Templates(directory=BASE_DIR / "templates")
@@ -78,7 +82,7 @@ async def browser_http_error(request: Request, exc: StarletteHTTPException):
         if not user or not user.active:
             if exc.status_code == 403:
                 request.session.clear()
-                return RedirectResponse("/login?sessao=expirada", 303)
+                return RedirectResponse("/posto?expirado=1" if request.cookies.get(ws.COOKIE) else "/login?sessao=expirada", 303)
             user = None
         message = exc.detail if isinstance(exc.detail, str) else "Não foi possível abrir esta página."
         return templates.TemplateResponse(request, "access_error.html", {"user": user, "status": exc.status_code, "message": message}, status_code=exc.status_code)
@@ -96,7 +100,7 @@ def ensure_runtime_schema():
                 conn.execute(text(f"ALTER TABLE users ADD COLUMN must_change_password BOOLEAN NOT NULL DEFAULT {default_value}"))
 
     # Colunas novas são opcionais para preservar registros anteriores.
-    additions = {"cash_transactions": {"transfer_other_account_id": "INTEGER REFERENCES financial_accounts(id)"}, "users": {"department_id": "INTEGER REFERENCES departments(id)"},
+    additions = {"cash_transactions": {"transfer_other_account_id": "INTEGER REFERENCES financial_accounts(id)"}, "users": {"department_id": "INTEGER REFERENCES departments(id)", "cpf": "VARCHAR(11)"}, "workstations": {"last_write_off_at": "TIMESTAMP NULL"},
                  "catalog_products": {"closing_group_id": "INTEGER REFERENCES cash_groups(id)", "source_real_cost": "NUMERIC(14,4)", "sale_price": "NUMERIC(14,4)", "icms": "VARCHAR(40)", "traditional_margin": "NUMERIC(14,4)", "source_status": "VARCHAR(20)", "source_barcode": "VARCHAR(80)", "ncm": "VARCHAR(20)"},
                  "product_write_offs": {"closing_group_id": "INTEGER REFERENCES cash_groups(id)", "department_id": "INTEGER REFERENCES departments(id)", "department_name": "VARCHAR(120)", "operator_name": "VARCHAR(120)", "catalog_barcode": "VARCHAR(80)"}}
     with engine.begin() as conn:
@@ -106,6 +110,9 @@ def ensure_runtime_schema():
                 for name, ddl in fields.items():
                     if name not in old:
                         conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+
+    with engine.begin() as conn:
+        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_cpf ON users (cpf)"))
 
     # Marca quando cada fornecedor efetivamente clicou em salvar/enviar a cotação.
     if "quote_suppliers" in tables:
@@ -172,6 +179,8 @@ def healthz():
 
 @app.get("/", response_class=HTMLResponse)
 def home(request: Request, db: Session = Depends(get_db)):
+    if ws.device(request, db):
+        return RedirectResponse("/posto", 303)
     user = current_user(request, db)
     if not user or not user.active:
         request.session.clear()
@@ -189,20 +198,19 @@ def login_page(request: Request):
 @app.post("/login", response_class=HTMLResponse)
 def login(request: Request, email: str = Form(...), password: str = Form(...), db: Session = Depends(get_db)):
     user = db.scalar(select(User).where(User.email == email.strip().lower()))
-    if not user or not user.active or not verify_password(password, user.password_hash):
+    if not user or not user.active or (user.role == "employee" and user.email.endswith("@employee.invalid")) or not verify_password(password, user.password_hash):
         return templates.TemplateResponse(request, "login.html", {"error": "E-mail ou senha inválidos."}, status_code=400)
-    request.session.clear()
-    request.session["user_id"] = user.id
-    request.session["role"] = user.role
+    ws.end_session(request, db)
+    ws.begin_session(request, db, user, ws.device(request, db, lock=True))
     if user.role in ("supplier", "employee") and user.must_change_password:
         return RedirectResponse("/fornecedor/alterar-senha", 303)
     return RedirectResponse("/admin" if user.role == "admin" else "/admin/baixas/nova" if user.role == "employee" else "/fornecedor", 303)
 
 
 @app.post("/logout")
-def logout(request: Request):
-    request.session.clear()
-    return RedirectResponse("/login", 303)
+def logout(request: Request, db: Session = Depends(get_db)):
+    ws.end_session(request, db)
+    return RedirectResponse("/posto" if ws.device(request, db) else "/login", 303)
 
 
 @app.get("/admin", response_class=HTMLResponse)
@@ -939,6 +947,8 @@ def supplier_change_password_submit(
             status_code=400,
         )
 
+    if user.role == "employee" and (len(password) > 256 or ws.password_in_use(db, password, user.id)):
+        return templates.TemplateResponse(request, "change_password.html", {"user": user, "first_access": first_access, "error": "Escolha uma senha pessoal diferente das utilizadas por outros colaboradores (até 256 caracteres)."}, status_code=400)
     user.password_hash = hash_password(password)
     user.must_change_password = False
     db.commit()
@@ -1303,6 +1313,8 @@ def product_write_off_new(request: Request, db: Session = Depends(get_db)):
 async def product_write_off_create(request: Request, db: Session = Depends(get_db)):
     user = require_write_off_user(request, db)
     form = await request.form()
+    if request.session.get('posto_token') and form.get('posto_marker') != request.session.get('posto_marker'):
+        raise HTTPException(403, 'O posto foi bloqueado ou mudou de usuário. Abra uma nova baixa.')
     try:
         data = write_off_values(form)
         dept = checked_department(db, user)
@@ -1318,6 +1330,10 @@ async def product_write_off_create(request: Request, db: Session = Depends(get_d
             save_product_barcode(db, form, data)
     except (ValueError, InvalidOperation) as exc:
         return render_write_off_form(request, db, user, values=dict(form), error=str(exc) if isinstance(exc, ValueError) else "Valor numérico inválido.")
+    if user.role == "employee" and request.session.get("posto_token") and not ws.record_write_off(request, db, user):
+        db.rollback()
+        request.session.clear()
+        return RedirectResponse("/posto?expirado=1", 303)
     db.add(ProductWriteOff(**data, created_by_user_id=user.id, department_id=dept.id, department_name=dept.name, operator_name=user.name))
     try:
         db.commit()
@@ -1402,29 +1418,53 @@ def users_page(request: Request, db: Session = Depends(get_db)):
     return templates.TemplateResponse(request,'employees.html',{'user':user,'users':users,'departments':db.scalars(select(Department).order_by(Department.name)).all()})
 
 
+def normalize_cpf(value):
+    value = value.strip()
+    if not re.fullmatch(r"(?:[0-9]{11}|[0-9]{3}\.[0-9]{3}\.[0-9]{3}-[0-9]{2})", value):
+        raise ValueError('Informe um CPF com 11 dígitos.')
+    digits = ''.join(c for c in value if c.isdigit())
+    if len(set(digits)) == 1:
+        raise ValueError('CPF inválido.')
+    for size in (9, 10):
+        check = (sum(int(digits[i]) * (size + 1 - i) for i in range(size)) * 10) % 11
+        if int(digits[size]) != (0 if check == 10 else check):
+            raise ValueError('CPF inválido. Confira os dígitos.')
+    return digits
+
+
 @app.post('/admin/usuarios')
-def user_save(request: Request, name: str=Form(...), email: str=Form(...), department_id: str=Form(''), password: str=Form(''), user_id: str=Form(''), active: str=Form('1'), db:Session=Depends(get_db)):
-    require_role(request,db,'admin')
-    name,email=name.strip(),email.strip().lower()
-    if not name or len(name)>120 or not email or len(email)>180 or '@' not in email: raise HTTPException(400,'Nome ou e-mail inválido.')
+def user_save(request: Request, name: str=Form(...), cpf: str=Form(''), department_id: str=Form(''), password: str=Form(''), user_id: str=Form(''), active: str=Form('1'), db:Session=Depends(get_db)):
+    admin = require_role(request,db,'admin')
     row=db.get(User,int(user_id)) if user_id.isdigit() else None
     if user_id and (not row or row.role not in ('admin','employee')): raise HTTPException(404,'Usuário interno não encontrado.')
+    def error(message):
+        return templates.TemplateResponse(request,'employees.html',{'user':admin,'users':db.scalars(select(User).where(User.role.in_(['admin','employee'])).order_by(User.name)).all(),'departments':db.scalars(select(Department).order_by(Department.name)).all(),'error':message}, status_code=400)
+    name=name.strip()
+    if not name or len(name)>120: return error('Nome inválido.')
     dept=db.get(Department,int(department_id)) if department_id.isdigit() else None
-    if (not row or row.role=='employee') and (not dept or not dept.active) and active=='1': raise HTTPException(400,'Selecione um setor ativo.')
-    if department_id and not dept: raise HTTPException(400,'Setor inválido.')
+    if (not row or row.role=='employee') and (not dept or not dept.active) and active=='1': return error('Selecione um setor ativo.')
+    if department_id and not dept: return error('Setor inválido.')
     if row and row.role=='admin':
-        # Nesta tela, administradores só recebem o vínculo; não alterar credenciais/permissões.
         row.department_id=dept.id if dept else None
     else:
-        if password and (len(password)<8 or len(password)>256): raise HTTPException(400,'Senha provisória deve ter de 8 a 256 caracteres.')
-        other=db.scalar(select(User).where(User.email==email))
-        if other and (not row or other.id!=row.id): raise HTTPException(400,'E-mail já cadastrado.')
+        try: cpf=normalize_cpf(cpf)
+        except ValueError as exc: return error(str(exc))
+        other=db.scalar(select(User).where(User.cpf==cpf))
+        if other and (not row or other.id!=row.id): return error('CPF já cadastrado.')
+        if password and not 8<=len(password)<=256: return error('Senha pessoal deve ter de 8 a 256 caracteres.')
+        if password and ws.password_in_use(db, password, row.id if row else None): return error('Escolha uma senha diferente das utilizadas por outros colaboradores.')
         if not row:
-            if not password: raise HTTPException(400,'Informe uma senha provisória.')
-            row=User(role='employee',name=name,email=email,password_hash=hash_password(password),must_change_password=True);db.add(row)
-        row.name=name;row.email=email;row.active=active=='1';row.department_id=dept.id if dept else None
-        if password: row.password_hash=hash_password(password);row.must_change_password=True
-    db.commit()
+            if not password: return error('Informe uma senha pessoal.')
+            # O campo legado email continua obrigatório no banco, mas não é solicitado
+            # nem utilizado para autenticar novos colaboradores.
+            row=User(role='employee',name=name,email=f'posto-{secrets.token_hex(16)}@employee.invalid',password_hash=hash_password(password),must_change_password=False);db.add(row)
+        elif password:
+            row.password_hash=hash_password(password);row.must_change_password=False
+        row.name=name;row.cpf=cpf;row.active=active=='1';row.department_id=dept.id if dept else None
+    try: db.commit()
+    except IntegrityError:
+        db.rollback()
+        return error('Não foi possível salvar. Confira se o CPF já foi cadastrado.')
     return RedirectResponse('/admin/usuarios',303)
 
 
@@ -1593,3 +1633,120 @@ def catalog_model(request:Request,db:Session=Depends(get_db)):
     for col,width in [('A',23),('B',45),('C',20),('D',20),('E',15),('F',40)]: ws.column_dimensions[col].width=width
     stream=io.BytesIO();wb.save(stream);stream.seek(0)
     return StreamingResponse(stream,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':'attachment; filename=modelo_cadastro_produtos.xlsx'})
+
+
+# V7.23 — posto de trabalho autorizado para computadores compartilhados.
+@app.get('/admin/postos', response_class=HTMLResponse)
+def workstation_setup(request: Request, db: Session = Depends(get_db)):
+    user = require_role(request, db, 'admin')
+    token = secrets.token_urlsafe(32)
+    request.session['posto_csrf'] = token
+    return templates.TemplateResponse(request, 'workstation_setup.html', {'user': user, 'token': token, 'current': ws.device(request, db), 'stations': db.scalars(select(Workstation).order_by(Workstation.id.desc())).all()})
+
+
+def require_station_admin(request, db, token, password):
+    user = require_role(request, db, 'admin')
+    if not token or not secrets.compare_digest(token, request.session.get('posto_csrf', '')) or not verify_password(password, user.password_hash):
+        raise HTTPException(403, 'Confirmação administrativa inválida. Volte e confira a senha.')
+    return user
+
+
+@app.post('/admin/postos/ativar')
+def workstation_activate(request: Request, name: str = Form(...), token: str = Form(...), password: str = Form(...), db: Session = Depends(get_db)):
+    require_station_admin(request, db, token, password)
+    name = name.strip()
+    if not name or len(name) > 120:
+        raise HTTPException(400, 'Informe o nome do computador.')
+    old = ws.device(request, db, lock=True)
+    if old:
+        old.active = False
+        old.session_hash = None
+        old.session_user_id = None
+        old.last_activity = None
+        old.last_write_off_at = None
+    raw = secrets.token_urlsafe(32)
+    db.add(Workstation(name=name, device_hash=ws.digest(raw)))
+    db.commit()
+    request.session.clear()
+    response = RedirectResponse('/posto', 303)
+    response.set_cookie(ws.COOKIE, raw, max_age=90*24*3600, httponly=True, secure=(os.getenv('COOKIE_SECURE','0') == '1' or request.url.scheme == 'https'), samesite='strict')
+    return response
+
+
+@app.post('/admin/postos/{station_id}/desativar')
+def workstation_disable(station_id: int, request: Request, token: str = Form(...), password: str = Form(...), db: Session = Depends(get_db)):
+    require_station_admin(request, db, token, password)
+    station = db.get(Workstation, station_id)
+    if not station:
+        raise HTTPException(404, 'Posto não encontrado.')
+    current = ws.device(request, db)
+    is_current = current and current.id == station.id
+    station.active = False
+    station.session_hash = None
+    station.session_user_id = None
+    station.last_activity = None
+    station.last_write_off_at = None
+    db.commit()
+    if is_current:
+        request.session.clear()
+    response = RedirectResponse('/login' if is_current else '/admin/postos', 303)
+    if is_current:
+        response.delete_cookie(ws.COOKIE)
+    return response
+
+
+@app.get('/posto', response_class=HTMLResponse)
+def workstation_login_page(request: Request, db: Session = Depends(get_db)):
+    terminal = ws.device(request, db)
+    if not terminal:
+        return RedirectResponse('/login', 303)
+    ws.end_session(request, db)
+    return templates.TemplateResponse(request, 'workstation_login.html', {'station': terminal.name, 'error': None, 'expired': request.query_params.get('expirado') == '1'})
+
+
+@app.post('/posto', response_class=HTMLResponse)
+def workstation_login(request: Request, password: str = Form(...), db: Session = Depends(get_db)):
+    terminal = ws.device(request, db, lock=True)
+    if not terminal:
+        return RedirectResponse('/login', 303)
+    def error(message, code=400):
+        return templates.TemplateResponse(request, 'workstation_login.html', {'station': terminal.name, 'error': message}, status_code=code)
+    now = ws.utcnow()
+    if terminal.blocked_until and terminal.blocked_until > now:
+        return error('Muitas tentativas. Tente novamente em um minuto.', 429)
+    if terminal.blocked_until:
+        terminal.blocked_until = None
+        terminal.failed_attempts = 0
+    if not ws.SCAN_SLOTS.acquire(blocking=False):
+        return error('Acesso ocupado. Tente novamente.', 429)
+    try:
+        matches = [u for u in db.scalars(select(User).where(User.role == 'employee', User.active.is_(True))) if 8 <= len(password) <= 256 and verify_password(password, u.password_hash)]
+        if len(matches) != 1:
+            terminal.failed_attempts += 1
+            if terminal.failed_attempts >= 5:
+                terminal.blocked_until = ws.utcnow() + timedelta(seconds=60)
+            db.commit()
+            return error('Senha inválida ou não exclusiva. Se necessário, procure o administrador.')
+        user = matches[0]
+        terminal.failed_attempts = 0
+        terminal.blocked_until = None
+        ws.begin_session(request, db, user, terminal)
+        return RedirectResponse('/fornecedor/alterar-senha' if user.must_change_password else '/admin/baixas/nova', 303)
+    finally:
+        ws.SCAN_SLOTS.release()
+
+
+@app.post('/posto/atividade')
+def workstation_activity(request: Request, refresh: str = Form('0'), marker: str = Form('')):
+    if marker != request.session.get('posto_marker'):
+        return JSONResponse({'detail': 'Sessão substituída'}, status_code=409)
+    if not ws.session_valid(request, refresh=refresh == '1'):
+        request.session.clear()
+        return JSONResponse({'detail': 'Sessão expirada'}, status_code=401)
+    return {'ok': True, 'remaining_ms': request.state.posto_remaining_ms, 'fixed': request.state.posto_fixed}
+
+
+@app.post('/posto/bloquear')
+def workstation_lock(request: Request, db: Session = Depends(get_db)):
+    ws.end_session(request, db)
+    return JSONResponse({'ok': True})

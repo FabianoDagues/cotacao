@@ -1,0 +1,9 @@
+{% extends 'base.html' %}{% block title %}Computadores compartilhados{% endblock %}{% block content %}
+<div class="page-head"><div><h1>Computadores compartilhados</h1><p class="muted">V7.25 · Autorize o navegador de cada posto de trabalho.</p></div></div>
+<div class="card"><h2>Ativar neste computador</h2>
+<p>O acesso de colaboradores será feito somente pela senha pessoal. O administrador e fornecedores continuam entrando com e-mail e senha. Colaboradores: bloqueio após 1 minuto sem atividade antes da primeira baixa; depois, 1 minuto desde a última baixa salva. Administração: 2 minutos sem atividade.</p>
+{% if current %}<p>Posto atual: <strong>{{current.name}}</strong></p><a href="/posto">Ir para a tela do posto (encerra a sessão atual)</a>{% endif %}
+<form method="post" action="/admin/postos/ativar" class="stack"><input type="hidden" name="token" value="{{token}}"><label>Nome do computador<input name="name" required maxlength="120" placeholder="Ex.: Baixas – estoque"></label><label>Confirme sua senha de administrador<input type="password" name="password" required autocomplete="current-password"></label><button class="primary">Ativar neste navegador e sair</button></form>
+<p class="muted">A autorização dura 90 dias ou até apagar os cookies ou desativar o posto. Use /posto como página inicial do navegador.</p></div>
+<div class="card"><h2>Postos cadastrados</h2>{% for s in stations %}<div class="admin-record"><strong>{{s.name}}</strong><span>{{'Ativo' if s.active else 'Desativado'}}{% if current and current.id==s.id %} · Este navegador{% endif %}</span>{% if s.active %}<form class="stack" method="post" action="/admin/postos/{{s.id}}/desativar"><input type="hidden" name="token" value="{{token}}"><label>Senha do administrador<input name="password" type="password" required autocomplete="current-password"></label><button>Desativar posto</button></form>{% endif %}</div>{% else %}<p>Nenhum posto cadastrado.</p>{% endfor %}</div>
+{% endblock %}

@@ -17,6 +17,7 @@ class User(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(120))
     email: Mapped[str] = mapped_column(String(180), unique=True, index=True)
+    cpf: Mapped[str | None] = mapped_column(String(11), nullable=True, unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255))
     role: Mapped[str] = mapped_column(String(20), default="supplier")
     company_name: Mapped[str | None] = mapped_column(String(180), nullable=True)
@@ -276,3 +277,18 @@ class BankImportReset(Base):
     created_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     snapshot: Mapped[str] = mapped_column(Text)
     awaiting_opening: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class Workstation(Base):
+    __tablename__ = 'workstations'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    device_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    session_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    session_user_id: Mapped[int | None] = mapped_column(ForeignKey('users.id'), nullable=True)
+    last_activity: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_write_off_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    failed_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    blocked_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
