@@ -35,6 +35,7 @@ from .models import (
     CashTransaction,
     CashClassificationRule,
     BankImportReset,
+    GrantedLoan, LoanRepayment,
 )
 
 try:
@@ -113,7 +114,7 @@ def parse_date_value(value) -> Optional[date]:
 
 
 def tx_sign(transaction_type: str) -> Decimal:
-    return Decimal("1") if transaction_type in {"income", "transfer_in"} else Decimal("-1")
+    return Decimal("1") if transaction_type in {"income", "transfer_in", "loan_in"} else Decimal("-1")
 
 
 def account_balance(db: Session, account: FinancialAccount, until: Optional[date] = None) -> Decimal:
@@ -386,6 +387,8 @@ def filtered_transactions(
     if tx_type:
         if tx_type == "transfer":
             q = q.where(CashTransaction.transaction_type.in_(["transfer_in", "transfer_out"]))
+        elif tx_type == "loan":
+            q = q.where(CashTransaction.transaction_type.in_(["loan_in", "loan_out"]))
         else:
             q = q.where(CashTransaction.transaction_type == tx_type)
     if status:
@@ -431,6 +434,20 @@ def summarize_transactions(transactions):
         elif tx.transaction_type == "transfer_out":
             transfers_out += amount
             daily[tx.transaction_date]["transfer"] -= amount
+        elif tx.transaction_type == "loan_out":
+            transfers_out += amount
+            daily[tx.transaction_date]["transfer"] -= amount
+        elif tx.transaction_type == "loan_in":
+            if tx.loan_repayment is None:
+                raise ValueError("Devolução sem vínculo de empréstimo; confira o histórico.")
+            principal = Decimal(tx.loan_repayment.principal)
+            interest = amount - principal
+            transfers_in += principal
+            daily[tx.transaction_date]["transfer"] += principal
+            entries += interest
+            daily[tx.transaction_date]["income"] += interest
+            if interest and tx.group_id:
+                group_totals[tx.group_id]["income"] += interest
     return entries, expenses, transfers_in, transfers_out, daily, group_totals
 
 
@@ -498,6 +515,11 @@ def cashflow_page(
     entries, expenses, transfer_in, transfer_out, group_totals, opening, daily_rows, period_end_balance = period_summary(db, txs, start, end, account_id, has_detail_filter)
     period_movement = entries + transfer_in - expenses - transfer_out
     group_rows = build_group_rows(group_totals, group_map)
+    loan_in = sum((Decimal(t.loan_repayment.principal) for t in txs if t.transaction_type == "loan_in"), Decimal("0"))
+    loan_out = sum((Decimal(t.amount) for t in txs if t.transaction_type == "loan_out"), Decimal("0"))
+    loan_interest = sum((Decimal(t.amount)-Decimal(t.loan_repayment.principal) for t in txs if t.transaction_type == "loan_in"), Decimal("0"))
+    loan_by_tx = {l.transaction_id:l.id for l in db.scalars(select(GrantedLoan)).all()}
+    loan_by_tx.update({r.transaction_id:r.loan_id for r in db.scalars(select(LoanRepayment)).all()})
     return_params = [("inicio", start.isoformat()), ("fim", end.isoformat())]
     if account_id:
         return_params.append(("conta", str(account_id)))
@@ -531,8 +553,8 @@ def cashflow_page(
         "consolidated": bank_total + cash_total,
         "entries": entries,
         "expenses": expenses,
-        "transfer_in": transfer_in,
-        "transfer_out": transfer_out,
+        "transfer_in": transfer_in-loan_in,
+        "transfer_out": transfer_out-loan_out, "loan_in":loan_in, "loan_out":loan_out, "loan_interest":loan_interest, "loan_by_tx":loan_by_tx,
         "result": entries - expenses,
         "period_movement": period_movement,
         "opening": opening,
@@ -594,9 +616,14 @@ def cashflow_print(
     entries, expenses, transfer_in, transfer_out, group_totals, opening, daily_rows, period_end_balance = period_summary(db, txs, start, end, account_id, has_detail_filter)
     period_movement = entries + transfer_in - expenses - transfer_out
     group_rows = build_group_rows(group_totals, group_map)
+    loan_in = sum((Decimal(t.loan_repayment.principal) for t in txs if t.transaction_type == "loan_in"), Decimal("0"))
+    loan_out = sum((Decimal(t.amount) for t in txs if t.transaction_type == "loan_out"), Decimal("0"))
+    loan_interest = sum((Decimal(t.amount)-Decimal(t.loan_repayment.principal) for t in txs if t.transaction_type == "loan_in"), Decimal("0"))
+    loan_by_tx = {l.transaction_id:l.id for l in db.scalars(select(GrantedLoan)).all()}
+    loan_by_tx.update({r.transaction_id:r.loan_id for r in db.scalars(select(LoanRepayment)).all()})
     return templates.TemplateResponse(request, "cashflow_print.html", {
         "user": user, "transactions": txs, "start": start, "end": end,
-        "entries": entries, "expenses": expenses, "transfer_in": transfer_in, "transfer_out": transfer_out,
+        "entries": entries, "expenses": expenses, "transfer_in": transfer_in-loan_in, "transfer_out": transfer_out-loan_out, "loan_in":loan_in, "loan_out":loan_out, "loan_interest":loan_interest, "loan_by_tx":loan_by_tx,
         "result": entries-expenses, "period_movement": period_movement,
         "opening": opening, "period_end_balance": period_end_balance,
         "has_detail_filter": has_detail_filter, "selected_status": status or "", "status_label": STATUS_LABELS[status or ""],
@@ -682,6 +709,8 @@ def cash_transaction_edit_page(tx_id: int, request: Request, return_to: Optional
     tx = db.get(CashTransaction, tx_id)
     if not tx:
         raise HTTPException(404, "Lançamento não encontrado")
+    if tx.transaction_type in {"loan_in", "loan_out"}:
+        raise HTTPException(400, "Desvincule o empréstimo antes de editar.")
     if tx.transfer_ref:
         raise HTTPException(400, "Transferências devem ser excluídas e lançadas novamente.")
     accounts, groups, _, _, _ = finance_context(db)
@@ -706,9 +735,10 @@ def cash_transaction_edit(
     return_to: str = Form(""), db: Session = Depends(get_db),
 ):
     require_admin(request, db)
+    db.scalars(select(FinancialAccount).order_by(FinancialAccount.id).with_for_update()).all()
     tx = db.get(CashTransaction, tx_id)
-    if not tx or tx.transfer_ref:
-        raise HTTPException(404, "Lançamento não encontrado ou não editável")
+    if not tx or tx.transfer_ref or tx.transaction_type in {"loan_in", "loan_out"}:
+        raise HTTPException(404, "Lançamento não encontrado ou não editável; desvincule empréstimos primeiro.")
     d = parse_date_value(transaction_date); value = abs(parse_money(amount))
     if not d or value <= 0 or transaction_type not in {"income", "expense"}:
         raise HTTPException(400, "Dados inválidos")
@@ -730,6 +760,7 @@ def cash_transaction_classify(
     tx_id: int, request: Request, subgroup_id: int = Form(...), group_id: Optional[int] = Form(None), return_to: str = Form(""), db: Session = Depends(get_db)
 ):
     require_admin(request, db)
+    db.scalars(select(FinancialAccount).order_by(FinancialAccount.id).with_for_update()).all()
     tx = db.get(CashTransaction, tx_id)
     if not tx or tx.transaction_type not in {"income", "expense"}:
         raise HTTPException(404)
@@ -851,9 +882,12 @@ def cash_transaction_transfer_submit(tx_id: int, request: Request, other_account
 @router.post("/admin/financeiro/lancamentos/{tx_id}/excluir")
 def cash_transaction_delete(tx_id: int, request: Request, return_to: str = Form(""), db: Session = Depends(get_db)):
     require_admin(request, db)
+    db.scalars(select(FinancialAccount).order_by(FinancialAccount.id).with_for_update()).all()
     tx = db.get(CashTransaction, tx_id)
     if not tx:
         raise HTTPException(404)
+    if tx.transaction_type in {"loan_in", "loan_out"}:
+        raise HTTPException(400, "Desvincule o empréstimo antes de excluir o lançamento.")
     if tx.transfer_ref:
         db.execute(delete(CashTransaction).where(CashTransaction.transfer_ref == tx.transfer_ref))
     else:
@@ -1101,7 +1135,7 @@ def existing_imported_transaction(db: Session, account_id: int, item: dict):
             if existing_tax and existing_tax != tax_id:
                 continue
         # O sinal precisa coincidir, aceitando transferências já reconhecidas.
-        positive_types = {"income", "transfer_in"}
+        positive_types = {"income", "transfer_in", "loan_in"}
         existing_positive = tx.transaction_type in positive_types
         if existing_positive != (signed > 0):
             continue
@@ -1626,6 +1660,8 @@ def bank_reset_submit(request:Request,account_id:int=Form(...),inicio:date=Form(
             db.execute(text("LOCK TABLE cash_transactions, bank_statement_imports IN SHARE ROW EXCLUSIVE MODE"))
         imported,all_rows,preserve,batches=reset_info(db,account,inicio)
         if not imported: raise ValueError('Não há lançamentos importados para remover nesse período.')
+        if any(t.transaction_type in {'loan_in','loan_out'} for t in imported):
+            raise ValueError('O período contém lançamentos vinculados a empréstimos. Desvincule as devoluções e cancele os empréstimos afetados antes de reiniciar. Nada foi removido.')
         snapshot_rows=dict(all_rows)
         for b in batches:
             snapshot_rows.update({t.id:t for t in db.scalars(select(CashTransaction).where(CashTransaction.bank_import_id==b.id)).all()})

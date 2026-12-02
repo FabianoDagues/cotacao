@@ -175,6 +175,8 @@ class CashTransaction(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     created_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
 
+    loan_repayment: Mapped["LoanRepayment | None"] = relationship(back_populates="transaction", uselist=False)
+
 class CashClassificationRule(Base):
     __tablename__ = "cash_classification_rules"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -292,3 +294,31 @@ class Workstation(Base):
     last_write_off_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     failed_attempts: Mapped[int] = mapped_column(Integer, default=0)
     blocked_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class GrantedLoan(Base):
+    __tablename__ = 'granted_loans'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    transaction_id: Mapped[int] = mapped_column(ForeignKey('cash_transactions.id', ondelete='RESTRICT'), unique=True)
+    borrower: Mapped[str] = mapped_column(String(180))
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    original_group_id: Mapped[int | None] = mapped_column(ForeignKey('cash_groups.id', ondelete='SET NULL'), nullable=True)
+    original_reconciled: Mapped[bool] = mapped_column(Boolean)
+    created_by_user_id: Mapped[int | None] = mapped_column(ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    transaction: Mapped['CashTransaction'] = relationship()
+    repayments: Mapped[list['LoanRepayment']] = relationship(back_populates='loan', order_by='LoanRepayment.id')
+
+
+class LoanRepayment(Base):
+    __tablename__ = 'loan_repayments'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    loan_id: Mapped[int] = mapped_column(ForeignKey('granted_loans.id', ondelete='RESTRICT'), index=True)
+    transaction_id: Mapped[int] = mapped_column(ForeignKey('cash_transactions.id', ondelete='RESTRICT'), unique=True)
+    principal: Mapped[Decimal] = mapped_column(Numeric(16,2))
+    original_group_id: Mapped[int | None] = mapped_column(ForeignKey('cash_groups.id', ondelete='SET NULL'), nullable=True)
+    original_reconciled: Mapped[bool] = mapped_column(Boolean)
+    created_by_user_id: Mapped[int | None] = mapped_column(ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    loan: Mapped['GrantedLoan'] = relationship(back_populates='repayments')
+    transaction: Mapped['CashTransaction'] = relationship(back_populates="loan_repayment")

@@ -39,6 +39,7 @@ app.middleware("http")(ws.workstation_guard)
 app.add_middleware(SessionMiddleware, secret_key=os.getenv("SECRET_KEY", "troque-esta-chave-em-producao"), https_only=os.getenv("COOKIE_SECURE", "0") == "1")
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 templates = Jinja2Templates(directory=BASE_DIR / "templates")
+from . import loans  # register loan routes on finance router
 app.include_router(finance_router)
 app.include_router(closing_router)
 APP_TIMEZONE = os.getenv("APP_TIMEZONE", "America/Sao_Paulo")
