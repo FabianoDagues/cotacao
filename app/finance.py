@@ -1109,21 +1109,6 @@ def existing_imported_transaction(db: Session, account_id: int, item: dict):
     return None
 
 
-def synthetic_transfer_match(db: Session, account_id: int, item: dict):
-    signed = Decimal(item["signed_amount"])
-    expected_type = "transfer_in" if signed > 0 else "transfer_out"
-    candidates = db.scalars(select(CashTransaction).where(
-        CashTransaction.account_id == account_id,
-        CashTransaction.transaction_date == item["date"],
-        CashTransaction.amount == abs(signed),
-        CashTransaction.transaction_type == expected_type,
-        CashTransaction.source == "transfer",
-        CashTransaction.reconciled.is_(False),
-        CashTransaction.transfer_ref.is_not(None),
-    )).all()
-    return candidates[0] if len(candidates) == 1 else None
-
-
 def classify_statement_item(profile: str, item: dict) -> dict:
     signed = Decimal(item["signed_amount"])
     desc = norm_text(item.get("description"))
@@ -1532,14 +1517,56 @@ def plan_ofx_import(db, account, rows, info):
     return plan
 
 
-def check_synthetic_matches(db,account,plan):
-    counts=Counter((r["date"],r["signed_amount"]) for r,k,dup in plan if not dup)
+def plan_synthetic_matches(db, account, plan, info):
+    """Reserve each provisional transfer once, identically in preview and import.
+
+    Itaú can post a PIX on the next business day and retain the original
+    transaction date (DD/MM) in the memo. Never infer a cross-date match
+    from the amount alone. Require an existing imported opposite bank leg.
+    """
     pending=db.scalars(select(CashTransaction).where(CashTransaction.account_id==account.id,
-        CashTransaction.source=="transfer",CashTransaction.reconciled.is_(False),CashTransaction.transfer_ref.is_not(None))).all()
-    pending_counts=Counter((t.transaction_date,tx_sign(t.transaction_type)*Decimal(t.amount)) for t in pending)
-    for key,n in counts.items():
-        if pending_counts[key] and (n!=1 or pending_counts[key]!=1):
-            raise ValueError(f'Transferência pendente ambígua em {key[0]:%d/%m/%Y}, R$ {key[1]:.2f}. Confira antes de importar.')
+        CashTransaction.source=="transfer", CashTransaction.reconciled.is_(False),
+        CashTransaction.transfer_ref.is_not(None))).all()
+    by_amount=defaultdict(list)
+    for t in pending:
+        by_amount[(t.transaction_type,Decimal(t.amount))].append(t)
+    choices={}; counts=Counter()
+    for r,k,dup in plan:
+        if dup: continue
+        signed=Decimal(r["signed_amount"])
+        direction="transfer_in" if signed>0 else "transfer_out"
+        memo=norm_text(r.get("description"))
+        # Only an explicit original PIX date in the bank's own memo is evidence.
+        pix_dates=set(re.findall(r"(?<![0-9])([0-3][0-9]/[01][0-9])(?![0-9/])",memo)) if (
+            info.get("profile")=="itau" and info.get("format")=="ofx" and is_own_party(r) and
+            memo.startswith("pix recebido" if signed>0 else "pix enviado")) else set()
+        candidates=[]
+        for t in by_amount[(direction,abs(signed))]:
+            if t.transaction_date==r["date"]:
+                candidates.append(t); continue
+            if not (0<(r["date"]-t.transaction_date).days<=3 and
+                    pix_dates=={t.transaction_date.strftime("%d/%m")}):
+                continue
+            peers=db.scalars(select(CashTransaction).where(CashTransaction.transfer_ref==t.transfer_ref,
+                CashTransaction.id!=t.id)).all()
+            if len(peers)!=1: continue
+            peer=peers[0]
+            if (peer.source!="bank_import" or peer.account_id==account.id or
+                peer.transaction_type!=("transfer_out" if signed>0 else "transfer_in") or
+                Decimal(peer.amount)!=abs(signed) or peer.transaction_date!=t.transaction_date or
+                t.transfer_other_account_id not in (None,peer.account_id) or
+                peer.transfer_other_account_id not in (None,account.id)):
+                continue
+            if t.transaction_date<info["start"]:
+                raise ValueError(f'Transferência de R$ {abs(signed):.2f} criada em {t.transaction_date:%d/%m/%Y}, contabilizada em {r["date"]:%d/%m/%Y}. Exporte também a data original para conferir o saldo anterior. Nada gravado.')
+            candidates.append(t)
+        if len(candidates)>1:
+            raise ValueError(f'Transferência pendente ambígua em {r["date"]:%d/%m/%Y}, R$ {signed:.2f}. Confira antes de importar.')
+        if candidates:
+            choices[k]=candidates[0]; counts[candidates[0].id]+=1
+    if any(n>1 for n in counts.values()):
+        raise ValueError('Transferência pendente corresponde a mais de um movimento do extrato. Confira antes de importar. Nada gravado.')
+    return choices
 
 
 def reset_info(db,account,start):
@@ -1694,7 +1721,12 @@ async def bank_import_submit(request:Request, account_id:int=Form(...), statemen
         if reset and pdf_info["start"]!=reset.start_date:
             raise ValueError(f'Primeira importação após limpeza deve começar em {reset.start_date:%d/%m/%Y}.')
         plan=plan_ofx_import(db,account,rows,pdf_info) if fmt=="ofx" else plan_statement_import(db,account,rows,pdf_info)
-        check_synthetic_matches(db,account,plan)
+        synthetic_matches=plan_synthetic_matches(db,account,plan,pdf_info)
+        date_changes=[(synthetic_matches[k].transaction_date,r["date"],abs(r["signed_amount"])) for r,k,dup in plan
+            if not dup and k in synthetic_matches and synthetic_matches[k].transaction_date!=r["date"]]
+        if date_changes:
+            details="; ".join(f"R$ {v:.2f}: {old:%d/%m/%Y} → {new:%d/%m/%Y}" for old,new,v in date_changes[:10])
+            notice+=f" Transferências provisórias identificadas com data contábil diferente ({len(date_changes)}): {details}. A data na conta de destino será a do extrato; a conta de origem será preservada."
         before=account_balance(db,account,pdf_info["start"]-timedelta(days=1))
         prior=db.scalar(select(func.count(CashTransaction.id)).where(CashTransaction.account_id==account.id,CashTransaction.transaction_date<pdf_info["start"])) or 0
         existing_count=db.scalar(select(func.count(CashTransaction.id)).where(CashTransaction.account_id==account.id)) or 0
@@ -1706,13 +1738,13 @@ async def bank_import_submit(request:Request, account_id:int=Form(...), statemen
         if mode=="preview":
             projected=account_balance(db,account,pdf_info["last"])
             if anchor: projected+=pdf_info["opening"]-Decimal(account.opening_balance or 0)
-            for item,_,duplicate in plan:
-                if not duplicate and item["date"]<=pdf_info["last"] and not synthetic_transfer_match(db,account.id,item):
+            for item,key,duplicate in plan:
+                if not duplicate and item["date"]<=pdf_info["last"] and key not in synthetic_matches:
                     projected+=item["signed_amount"]
             if projected!=pdf_info["closing"]:
                 raise ValueError(f'Conferência: saldo projetado R$ {projected:.2f} difere do saldo contábil R$ {pdf_info["closing"]:.2f}. Nenhum lançamento gravado.')
             n=sum(not duplicate for _,_,duplicate in plan)
-            msg=f"Conferência sem gravação: {len(rows)} movimentos; {n} ainda não encontrados no sistema; {len(rows)-n} já importados."
+            msg=f"Conferência sem gravação: {len(rows)} movimentos; {n-len(synthetic_matches)} novos lançamentos; {len(synthetic_matches)} contrapartidas provisórias a conciliar; {len(rows)-n} já importados."
             if pdf_info:
                 msg+=f" {fmt.upper()} {BANK_PROFILE_LABELS[file_profile]}: saldo projetado R$ {projected:.2f}; saldo inicial R$ {pdf_info['opening']:.2f}; saldo de referência em {pdf_info['last']:%d/%m/%Y}: R$ {pdf_info['closing']:.2f}."
                 if pdf_info.get("pending_count"):
@@ -1745,8 +1777,11 @@ async def bank_import_submit(request:Request, account_id:int=Form(...), statemen
             if pdf_info.get("manual_balance"):
                 raw_payload["manual_balance_reference"]={"start":str(pdf_info["start"]),"opening":str(pdf_info["opening"]),"end":str(pdf_info["last"]),"closing":str(pdf_info["closing"])}
             # Se uma transferência foi criada manualmente pelo outro lado, concilia em vez de duplicar.
-            synthetic=synthetic_transfer_match(db, account.id, item)
+            synthetic=synthetic_matches.get(import_key)
             if synthetic:
+                if synthetic.transaction_date!=item["date"]:
+                    raw_payload["previous_provisional_date"]=str(synthetic.transaction_date)
+                    synthetic.transaction_date=item["date"]
                 synthetic.description=item["description"]
                 synthetic.counterparty=item.get("counterparty")
                 synthetic.document_number=item["document"]
