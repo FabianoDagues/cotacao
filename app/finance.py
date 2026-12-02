@@ -1468,11 +1468,11 @@ def plan_ofx_import(db, account, rows, info):
         CashTransaction.transaction_date>=info["start"],CashTransaction.transaction_date<=info["last"],
         CashTransaction.source=="bank_import")).all()
     def raw(tx):
-        try: return json.loads(tx.raw_data or "{}")
+        try: value=json.loads(tx.raw_data or "{}")
         except (ValueError, TypeError): return {}
+        return value if isinstance(value,dict) else {}
     if any(not raw(tx).get("fitid") for tx in old):
         raise ValueError("Há lançamentos de PDF/Excel nesse período. Use a reinicialização por conta antes da primeira importação OFX, ou escolha um período sem sobreposição.")
-    plan=[]; matched=set()
     keys=[hashlib.sha256(f'OFX|{account.id}|{r["fitid"]}'.encode()).hexdigest() for r in rows]
     # Query in chunks to support SQLite as well as PostgreSQL.
     existing={}
@@ -1483,17 +1483,52 @@ def plan_ofx_import(db, account, rows, info):
         CashTransaction.source!="bank_import")).all()
     manual_keys={(t.transaction_date,tx_sign(t.transaction_type)*Decimal(t.amount)) for t in manual
         if not (t.source=="transfer" and t.transfer_ref and not t.reconciled)}
-    for r,k in zip(rows,keys):
+    matched=set(); matches={}
+    def compatible(t,r,require_identity=False):
+        identity=raw(t).get("identity")
+        return (t.account_id==account.id and t.source=="bank_import" and t.transaction_date==r["date"]
+                and tx_sign(t.transaction_type)*Decimal(t.amount)==r["signed_amount"]
+                and (identity==statement_identity(r) if require_identity or identity else True))
+    # Reserve all exact FITID matches before trying bank-specific references.
+    for i,(r,k) in enumerate(zip(rows,keys)):
         t=existing.get(k)
         if t:
-            if t.account_id!=account.id or t.transaction_date!=r["date"] or tx_sign(t.transaction_type)*Decimal(t.amount)!=r["signed_amount"] or (raw(t).get("identity") and raw(t)["identity"]!=statement_identity(r)):
-                raise ValueError(f'OFX: FITID já registrado com data ou valor diferente ({r["date"]:%d/%m/%Y}). Nenhum lançamento gravado.')
-            matched.add(t.id)
-        elif (r["date"],r["signed_amount"]) in manual_keys:
+            if not compatible(t,r) or t.id in matched:
+                raise ValueError(f'OFX: FITID já registrado com dados diferentes ({r["date"]:%d/%m/%Y}). Nenhum lançamento gravado.')
+            matches[i]=t; matched.add(t.id)
+    if info.get("profile")=="c6":
+        # C6 exports may regenerate every FITID. Match only the original OFX
+        # document, full saved identity, date and signed value; never edited text.
+        # Check references across the account to catch changed dates as well.
+        by_document=defaultdict(list)
+        for t in db.scalars(select(CashTransaction).where(CashTransaction.account_id==account.id,
+                CashTransaction.source=="bank_import")).all():
+            meta=raw(t); original=meta.get("row")
+            if (meta.get("profile")=="c6" and meta.get("format")=="ofx" and meta.get("fitid")
+                    and isinstance(original,list) and len(original)==8 and original[0]=="OFX"
+                    and isinstance(original[7],str) and original[7]):
+                by_document[original[7]].append(t)
+        counts=Counter(r.get("document") for r in rows if r.get("document"))
+        for i,r in enumerate(rows):
+            if i in matches: continue
+            document=r.get("document")
+            candidates=by_document.get(document,[]) if document else []
+            if not candidates: continue
+            if (counts[document]!=1 or len(candidates)!=1 or candidates[0].id in matched
+                    or not compatible(candidates[0],r,require_identity=True)):
+                raise ValueError(f'C6: referência bancária ambígua ou com dados divergentes em {r["date"]:%d/%m/%Y}, R$ {r["signed_amount"]:.2f}. Nada gravado. Confira o histórico e o extrato.')
+            t=candidates[0]; matches[i]=t; matched.add(t.id)
+    missing=[t for t in old if t.id not in matched]
+    if missing:
+        details="; ".join(f'{t.transaction_date:%d/%m/%Y} — R$ {tx_sign(t.transaction_type)*Decimal(t.amount):.2f}' for t in missing[:5])
+        raise ValueError(f'OFX sobreposto: {len(missing)} lançamento(s) anterior(es) não identificado(s): {details}. Exporte o período completo ou confira os lançamentos anteriores. Nada gravado.')
+    plan=[]
+    for i,(r,k) in enumerate(zip(rows,keys)):
+        t=matches.get(i)
+        if t is None and (r["date"],r["signed_amount"]) in manual_keys:
             raise ValueError(f'OFX: possível duplicidade com lançamento manual em {r["date"]:%d/%m/%Y}, R$ {r["signed_amount"]:.2f}. Confira no fluxo de caixa.')
-        plan.append((r,k,t is not None))
-    if any(t.id not in matched for t in old):
-        raise ValueError('OFX sobreposto sem todos os FITIDs previamente importados. Exporte o período completo ou confira os lançamentos anteriores.')
+        # Preserve existing IDs, import keys, classifications and transfer links.
+        plan.append((r,t.import_key if t else k,t is not None))
     return plan
 
 

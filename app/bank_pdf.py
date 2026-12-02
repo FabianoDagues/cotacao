@@ -6,7 +6,7 @@ from decimal import Decimal
 from collections import defaultdict, Counter
 
 M = r'\d[\d.]*,\d{2}'
-PDF_IMPORT_VERSION = '7.21'
+PDF_IMPORT_VERSION = '7.26'
 
 def norm(s):
     return ' '.join(''.join(c for c in unicodedata.normalize('NFKD',s) if not unicodedata.combining(c)).lower().split())
