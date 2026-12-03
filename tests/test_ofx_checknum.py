@@ -66,6 +66,33 @@ class ChecknumTest(unittest.TestCase):
         plan=self.plan(info)
         self.assertEqual(sum(d for _,_,d in plan),14)
         self.assertEqual(sum(not d for _,_,d in plan),35)
+    def test_itau_renumbered_real_collision(self):
+        import os
+        path=os.environ.get('OFX_TEST_FILE')
+        if not path: self.skipTest('OFX privado não incluído no pacote')
+        with open(path,'rb') as f: info=read_ofx(f.read())
+        target=next(r for r in info['rows'] if r['checknum']=='20261201014')
+        previous=list(target['raw']); previous[2]=previous[7]='20261201001'
+        k=hashlib.sha256(f'OFX|CHECKNUM|{self.account.id}|20261201001'.encode()).hexdigest()
+        t=CashTransaction(account_id=self.account.id,transaction_date=target['date'],description='Descrição editada',transaction_type='income',amount=Decimal('1363.61'),source='bank_import',import_key=k,raw_data=json.dumps(dict(format='ofx',row=previous,checknum='20261201001')))
+        self.db.add(t); self.db.flush()
+        plan=self.plan(info); by_doc={r['checknum']:(key,dup) for r,key,dup in plan}
+        self.assertEqual(by_doc['20261201014'],(k,True))
+        self.assertFalse(by_doc['20261201001'][1]); self.assertNotEqual(by_doc['20261201001'][0],k)
+        self.assertEqual(sum(d for _,_,d in plan),1)
+        for r,key,dup in plan:
+            if not dup:
+                self.db.add(CashTransaction(account_id=self.account.id,transaction_date=r['date'],description=r['description'],transaction_type='income' if r['signed_amount']>0 else 'expense',amount=abs(r['signed_amount']),source='bank_import',import_key=key,raw_data=json.dumps(dict(format='ofx',row=r['raw'],checknum=r['checknum']))))
+        self.db.flush()
+        self.assertTrue(all(d for _,_,d in self.plan(info)))
+    def test_itau_unresolved_amount(self):
+        self.save(statement('341'))
+        info=statement('341'); info['rows'][0]['signed_amount']=Decimal('11')
+        with self.assertRaisesRegex(ValueError,'sobreposto'): self.plan(info)
+    def test_itau_ambiguous_renumbering(self):
+        self.save(statement('341'))
+        info=statement('341',(('B','002'),('C','003')))
+        with self.assertRaisesRegex(ValueError,'sobreposto'): self.plan(info)
     def test_overlap_missing(self):
         self.save(statement());
         with self.assertRaisesRegex(ValueError,'sobreposto'): self.plan(statement(movements=(('B','002'),)))

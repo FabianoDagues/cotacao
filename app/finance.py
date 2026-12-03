@@ -1498,7 +1498,23 @@ def plan_ofx_import(db, account, rows, info):
     documents=[r.get("checknum") for r in rows]
     if any(not isinstance(d,str) or not d or len(d)>120 for d in documents) or len(set(documents))!=len(documents):
         raise ValueError("OFX: CHECKNUM ausente, inválido ou repetido. Nada gravado.")
-    keys=[hashlib.sha256(f'OFX|CHECKNUM|{account.id}|{d}'.encode()).hexdigest() for d in documents]
+    itau=info.get("profile")=="itau"
+    # Itaú may renumber documents between exports. New keys include the
+    # original bank content; old keys are never rewritten.
+    def bank_signature(original):
+        if not isinstance(original,list) or len(original)!=8 or original[0]!="OFX": return None
+        kind,name,memo=(norm_text(original[j]) for j in (3,4,5))
+        return (kind,name,memo) if name or memo else None
+    def financial_key(r):
+        return (r["date"],Decimal(r["signed_amount"]).quantize(Decimal("0.01")))
+    def saved_key(t):
+        return (t.transaction_date,(tx_sign(t.transaction_type)*Decimal(t.amount)).quantize(Decimal("0.01")))
+    def new_key(r,d):
+        if not itau: return hashlib.sha256(f'OFX|CHECKNUM|{account.id}|{d}'.encode()).hexdigest()
+        day,value=financial_key(r)
+        payload=json.dumps(["OFX", "CHECKNUM", account.id, d, str(day), str(value), bank_signature(r.get("raw"))],ensure_ascii=False)
+        return hashlib.sha256(payload.encode()).hexdigest()
+    keys=[new_key(r,d) for r,d in zip(rows,documents)]
     by_document=defaultdict(list)
     for t in history:
         meta=raw(t)
@@ -1515,27 +1531,59 @@ def plan_ofx_import(db, account, rows, info):
     manual_keys={(t.transaction_date,tx_sign(t.transaction_type)*Decimal(t.amount)) for t in manual
         if not (t.source=="transfer" and t.transfer_ref and not t.reconciled)}
     matched=set(); matches={}
-    for i,r in enumerate(rows):
-        candidates=by_document.get(documents[i],[])
-        if not candidates: continue
-        t=candidates[0]
-        if len(candidates)!=1 or t.id in matched:
-            raise ValueError(f'OFX: CHECKNUM {documents[i]} ambíguo em {r["date"]:%d/%m/%Y}: {len(candidates)} registro(s) no histórico. Nenhum lançamento gravado.')
-        saved_amount=tx_sign(t.transaction_type)*Decimal(t.amount)
-        if t.transaction_date!=r["date"] or saved_amount!=r["signed_amount"]:
-            raise ValueError(f'OFX: CHECKNUM {documents[i]} com dados divergentes. Extrato: {r["date"]:%d/%m/%Y}, R$ {r["signed_amount"]:.2f}; histórico (ID {t.id}): {t.transaction_date:%d/%m/%Y}, R$ {saved_amount:.2f}. Nenhum lançamento gravado.')
-        # CHECKNUM, account, date and signed amount establish the match.
-        # Bank memo/name formatting may change; retain the original saved data.
+    def bind(i,t):
         matches[i]=t; matched.add(t.id)
+    if itau:
+        # Reserve exact original-content matches before accepting a document
+        # number alone: a shifted sequence may collide with another payment.
+        incoming=defaultdict(list); historical=defaultdict(list)
+        for i,r in enumerate(rows):
+            sig=bank_signature(r.get("raw"))
+            if sig: incoming[(financial_key(r),sig)].append(i)
+        for t in old:
+            sig=bank_signature(raw(t).get("row"))
+            if sig: historical[(saved_key(t),sig)].append(t)
+        for key,indices in incoming.items():
+            candidates=historical.get(key,[])
+            if len(indices)==len(candidates)==1:
+                bind(indices[0],candidates[0])
+        # For identical bank descriptions/amounts, only a unique CHECKNUM
+        # match can disambiguate. Never guess a renumbered identical payment.
+        for i,r in enumerate(rows):
+            if i in matches: continue
+            candidates=[t for t in by_document.get(documents[i],[]) if t.id not in matched and saved_key(t)==financial_key(r)]
+            if len(candidates)!=1: continue
+            t=candidates[0]
+            sig=bank_signature(r.get("raw")); prev=bank_signature(raw(t).get("row"))
+            if sig and prev and sig!=prev:
+                # Text changes alone are accepted only for a unique financial
+                # pair when no original-content match competed for either side.
+                if len([j for j,x in enumerate(rows) if j not in matches and financial_key(x)==financial_key(r)])!=1: continue
+                if len([x for x in old if x.id not in matched and saved_key(x)==financial_key(r)])!=1: continue
+            bind(i,t)
+    else:
+        for i,r in enumerate(rows):
+            candidates=by_document.get(documents[i],[])
+            if not candidates: continue
+            t=candidates[0]
+            if len(candidates)!=1 or t.id in matched:
+                raise ValueError(f'OFX: CHECKNUM {documents[i]} ambíguo em {r["date"]:%d/%m/%Y}: {len(candidates)} registro(s) no histórico. Nenhum lançamento gravado.')
+            saved_amount=tx_sign(t.transaction_type)*Decimal(t.amount)
+            if t.transaction_date!=r["date"] or saved_amount!=r["signed_amount"]:
+                raise ValueError(f'OFX: CHECKNUM {documents[i]} com dados divergentes. Extrato: {r["date"]:%d/%m/%Y}, R$ {r["signed_amount"]:.2f}; histórico (ID {t.id}): {t.transaction_date:%d/%m/%Y}, R$ {saved_amount:.2f}. Nenhum lançamento gravado.')
+            bind(i,t)
     missing=[t for t in old if t.id not in matched]
     if missing:
         details="; ".join(f'{t.transaction_date:%d/%m/%Y} — R$ {tx_sign(t.transaction_type)*Decimal(t.amount):.2f}' for t in missing[:5])
         raise ValueError(f'OFX sobreposto: {len(missing)} lançamento(s) anterior(es) não identificado(s): {details}. Exporte o período completo ou confira os lançamentos anteriores. Nada gravado.')
     plan=[]
+    known_keys={t.import_key for t in history if t.import_key}
     for i,(r,k) in enumerate(zip(rows,keys)):
         t=matches.get(i)
         if t is None and (r["date"],r["signed_amount"]) in manual_keys:
             raise ValueError(f'OFX: possível duplicidade com lançamento manual em {r["date"]:%d/%m/%Y}, R$ {r["signed_amount"]:.2f}. Confira no fluxo de caixa.')
+        if t is None and k in known_keys:
+            raise ValueError("OFX: chave de importação já existente sem correspondência segura. Nada gravado.")
         # Preserve existing IDs, import keys, classifications and transfer links.
         plan.append((r,t.import_key if t else k,t is not None))
     return plan
@@ -1886,4 +1934,4 @@ async def bank_import_submit(request:Request, account_id:int=Form(...), statemen
         return RedirectResponse("/admin/financeiro/importar?"+urlencode({"msg":msg+notice}),303)
     except Exception as exc:
         db.rollback()
-        return render_bank_import(request,db,user,error=(str(exc) if isinstance(exc,ValueError) else "Não foi possível concluir a importação. Nenhum lançamento foi gravado.") + (f" [Importador PDF V{PDF_IMPORT_VERSION}]" if locals().get("fmt")=="pdf" else " [Importador OFX V7.30]"))
+        return render_bank_import(request,db,user,error=(str(exc) if isinstance(exc,ValueError) else "Não foi possível concluir a importação. Nenhum lançamento foi gravado.") + (f" [Importador PDF V{PDF_IMPORT_VERSION}]" if locals().get("fmt")=="pdf" else " [Importador OFX V7.31]"))
