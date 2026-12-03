@@ -46,6 +46,26 @@ class ChecknumTest(unittest.TestCase):
     def test_conflict(self):
         self.save(statement()); info=statement(movements=(('B','001'),)); info['rows'][0]['signed_amount']=Decimal('11')
         with self.assertRaisesRegex(ValueError,'CHECKNUM'): self.plan(info)
+    def test_changed_description(self):
+        k=self.save(statement(),True)
+        info=statement(movements=(('B','001'),))
+        info['rows'][0]['description']='Descrição bancária alterada'
+        self.assertEqual(self.plan(info)[0][1:],(k,True))
+    def test_real_statement(self):
+        import os
+        path=os.environ.get('OFX_TEST_FILE')
+        if not path: self.skipTest('OFX privado não incluído no pacote')
+        with open(path,'rb') as f: info=read_ofx(f.read())
+        self.assertEqual(len(info['rows']),49)
+        self.assertEqual(info['opening']+sum(r['signed_amount'] for r in info['rows']),info['closing'])
+        for r,k,_ in self.plan(info):
+            if r['date']!=info['start']: continue
+            meta=dict(format='ofx',row=r['raw'],identity=dict(description='Texto anterior'))
+            self.db.add(CashTransaction(account_id=self.account.id,transaction_date=r['date'],description='Texto anterior',transaction_type='income' if r['signed_amount']>0 else 'expense',amount=abs(r['signed_amount']),source='bank_import',import_key=k,raw_data=json.dumps(meta)))
+        self.db.flush()
+        plan=self.plan(info)
+        self.assertEqual(sum(d for _,_,d in plan),14)
+        self.assertEqual(sum(not d for _,_,d in plan),35)
     def test_overlap_missing(self):
         self.save(statement());
         with self.assertRaisesRegex(ValueError,'sobreposto'): self.plan(statement(movements=(('B','002'),)))

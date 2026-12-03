@@ -1346,7 +1346,7 @@ def render_bank_import(request, db, user, message=None, error=None):
     account_profiles={a.id:BANK_PROFILE_LABELS.get(profile_from_bank_name(a.bank_name or a.name), "Genérico") for a in accounts}
     return templates.TemplateResponse(request,"bank_import.html",{
         "user":user,"accounts":accounts,"imports":imports,"rules":rules,"account_map":account_map,"group_map":group_map,
-        "account_profiles":account_profiles,"error":error,"message":message,"pdf_import_version":PDF_IMPORT_VERSION
+        "account_profiles":account_profiles,"error":error,"message":message,"pdf_import_version":PDF_IMPORT_VERSION,"ofx_import_version":"7.30"
     },status_code=400 if error else 200, headers={"Cache-Control":"no-store"})
 
 
@@ -1519,10 +1519,13 @@ def plan_ofx_import(db, account, rows, info):
         candidates=by_document.get(documents[i],[])
         if not candidates: continue
         t=candidates[0]
-        if (len(candidates)!=1 or t.id in matched or t.transaction_date!=r["date"]
-                or tx_sign(t.transaction_type)*Decimal(t.amount)!=r["signed_amount"]
-                or raw(t).get("identity")!=statement_identity(r)):
-            raise ValueError(f'OFX: CHECKNUM ambíguo ou com dados divergentes ({r["date"]:%d/%m/%Y}). Nenhum lançamento gravado.')
+        if len(candidates)!=1 or t.id in matched:
+            raise ValueError(f'OFX: CHECKNUM {documents[i]} ambíguo em {r["date"]:%d/%m/%Y}: {len(candidates)} registro(s) no histórico. Nenhum lançamento gravado.')
+        saved_amount=tx_sign(t.transaction_type)*Decimal(t.amount)
+        if t.transaction_date!=r["date"] or saved_amount!=r["signed_amount"]:
+            raise ValueError(f'OFX: CHECKNUM {documents[i]} com dados divergentes. Extrato: {r["date"]:%d/%m/%Y}, R$ {r["signed_amount"]:.2f}; histórico (ID {t.id}): {t.transaction_date:%d/%m/%Y}, R$ {saved_amount:.2f}. Nenhum lançamento gravado.')
+        # CHECKNUM, account, date and signed amount establish the match.
+        # Bank memo/name formatting may change; retain the original saved data.
         matches[i]=t; matched.add(t.id)
     missing=[t for t in old if t.id not in matched]
     if missing:
@@ -1883,4 +1886,4 @@ async def bank_import_submit(request:Request, account_id:int=Form(...), statemen
         return RedirectResponse("/admin/financeiro/importar?"+urlencode({"msg":msg+notice}),303)
     except Exception as exc:
         db.rollback()
-        return render_bank_import(request,db,user,error=(str(exc) if isinstance(exc,ValueError) else "Não foi possível concluir a importação. Nenhum lançamento foi gravado.") + f" [Importador bancário V{PDF_IMPORT_VERSION}]")
+        return render_bank_import(request,db,user,error=(str(exc) if isinstance(exc,ValueError) else "Não foi possível concluir a importação. Nenhum lançamento foi gravado.") + (f" [Importador PDF V{PDF_IMPORT_VERSION}]" if locals().get("fmt")=="pdf" else " [Importador OFX V7.30]"))

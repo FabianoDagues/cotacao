@@ -1,2 +1,2 @@
-V7.29 — Importação OFX por CHECKNUM
-Faça backup do PostgreSQL. Substitua os arquivos na raiz do repositório, preservando os caminhos. Não reinicialize o banco. Consulte README_ATUALIZACAO_V7_29.md.
+V7.30 — Correção de comparação OFX por CHECKNUM
+Faça backup do PostgreSQL. Substitua os arquivos preservando os caminhos. Não reinicialize o banco. Consulte README_ATUALIZACAO_V7_30.md.
