@@ -77,9 +77,7 @@ def read_ofx(content):
     if len(transactions)!=len(re.findall(r'<STMTTRN\s*>',listing,re.I)):
         raise ValueError('OFX: lançamento incompleto.')
     for tx in transactions:
-        fitid=field(tx,'FITID')
-        if len(fitid)>255 or fitid in seen: raise ValueError('OFX: identificador FITID repetido ou inválido no arquivo.')
-        seen.add(fitid)
+        fitid=field(tx,'FITID',False)
         d=dt(field(tx,'DTPOSTED')); signed=amount(field(tx,'TRNAMT'))
         kind=field(tx,'TRNTYPE'); memo=field(tx,'MEMO',False); name=field(tx,'NAME',False)
         desc=memo or name or kind
@@ -98,9 +96,13 @@ def read_ofx(content):
         if signed==0: raise ValueError('OFX: lançamento de valor zero. Confira o arquivo.')
         if (kind.upper()=='CREDIT' and signed<0) or (kind.upper()=='DEBIT' and signed>0): raise ValueError('OFX: natureza e sinal do lançamento não conferem.')
         if len(desc)>255 or len(name)>180: raise ValueError('OFX: descrição ou favorecido muito longo.')
-        doc=field(tx,'CHECKNUM',False) or field(tx,'REFNUM',False) or None
-        if len(doc or '')>120: raise ValueError('OFX: documento muito longo.')
-        rows.append(dict(date=d,signed_amount=signed,description=desc,counterparty=name if name and name!=desc else None,document=doc,tax_id=None,balance=None,fitid=fitid,raw=['OFX',str(d),fitid,kind,name,memo,str(signed),doc]))
+        doc=field(tx,'CHECKNUM',False)
+        if not doc or len(doc)>120:
+            raise ValueError(f'OFX: CHECKNUM ausente ou inválido em {d:%d/%m/%Y}. Nada gravado.')
+        if doc in seen:
+            raise ValueError(f'OFX: CHECKNUM repetido no arquivo ({doc}). Nada gravado. Confira os movimentos.')
+        seen.add(doc)
+        rows.append(dict(date=d,signed_amount=signed,description=desc,counterparty=name if name and name!=desc else None,document=doc,tax_id=None,balance=None,fitid=fitid,checknum=doc,raw=['OFX',str(d),fitid,kind,name,memo,str(signed),doc]))
     if not rows: raise ValueError('OFX sem movimentos válidos.')
     net=sum((r['signed_amount'] for r in rows),Decimal('0'))
     info=dict(profile=profile,rows=rows,account=account,agency=agency,closing=closing,last=last,start=start,end=end,format='ofx',ignored_balances=ignored)
