@@ -1,4 +1,5 @@
 import csv
+import json
 import io
 import os
 import unicodedata
@@ -24,6 +25,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 from openpyxl import load_workbook, Workbook
 
+from .quote_pricing import validate_quote_price
 from .db import Base, engine, get_db, SessionLocal
 from .models import User, PasswordResetToken, Quote, QuoteSupplier, QuoteItem, QuoteResponse, PurchaseOrder, PurchaseOrderItem, ProductWriteOff, ProductBarcode, Department, CatalogProduct
 from .security import hash_password, verify_password
@@ -507,16 +509,37 @@ def create_quote(
     title: str = Form(...),
     deadline: str = Form(...),
     suppliers: list[int] = Form(default=[]),
-    product_file: UploadFile = File(...),
+    product_file: Optional[UploadFile] = File(None),
+    catalog_items: str = Form("[]"),
     db: Session = Depends(get_db),
 ):
     user = require_role(request, db, "admin")
     all_suppliers = db.scalars(select(User).where(and_(User.role == "supplier", User.active == True)).order_by(User.company_name)).all()
     try:
         deadline_dt = datetime.fromisoformat(deadline)
-        rows = read_product_rows(product_file)
+        rows = read_product_rows(product_file) if product_file and product_file.filename else []
+        try:
+            selected = json.loads(catalog_items)
+            if not isinstance(selected, list) or len(selected) > 2000:
+                raise ValueError()
+            seen = set()
+            file_codes = {str(pick(row, "codigo", "código", "cod", "sku") or "").strip() for row in rows}
+            for entry in selected:
+                if not isinstance(entry, dict) or not isinstance(entry.get("key"), str):
+                    raise ValueError()
+                key = entry["key"]
+                product = db.get(CatalogProduct, key)
+                qty = parse_decimal(entry.get("qty"))
+                if not product or key in seen or not qty.is_finite() or qty <= 0 or qty >= Decimal("10000000000") or qty != qty.quantize(Decimal("0.0001")):
+                    raise ValueError()
+                if (product.code or product.barcode) in file_codes:
+                    raise ValueError("Produto já está na planilha.")
+                seen.add(key)
+                rows.append({"codigo": product.code or product.barcode, "produto": product.description, "quantidade": qty, "unidade": product.unit})
+        except (ValueError, InvalidOperation, TypeError):
+            raise ValueError("Confira os produtos selecionados, evite duplicar itens da planilha e use quantidades positivas com até 4 casas decimais.")
         if not rows:
-            raise ValueError("A planilha não contém produtos.")
+            raise ValueError("Adicione produtos pelo cadastro ou envie uma planilha.")
         if not suppliers:
             raise ValueError("Selecione ao menos um fornecedor.")
         quote = Quote(title=title.strip(), deadline=deadline_dt)
@@ -542,7 +565,19 @@ def create_quote(
         return RedirectResponse(f"/admin/cotacoes/{quote.id}", 303)
     except (ValueError, InvalidOperation) as exc:
         db.rollback()
-        return templates.TemplateResponse(request, "admin_quote_new.html", {"user": user, "suppliers": all_suppliers, "error": str(exc)}, status_code=400)
+        return templates.TemplateResponse(request, "admin_quote_new.html", {"user": user, "suppliers": all_suppliers, "error": str(exc), "draft_title": title, "draft_deadline": deadline, "draft_suppliers": suppliers, "draft_catalog": catalog_items}, status_code=400)
+
+
+@app.get("/admin/cotacoes/buscar-produtos")
+def quote_catalog_search(request: Request, q: str = "", modo: str = "description", db: Session = Depends(get_db)):
+    require_role(request, db, "admin")
+    q = q.strip()
+    if modo not in ("code", "description") or len(q) > 255 or (modo == "code" and len(q) > 80):
+        raise HTTPException(400, "Busca inválida.")
+    if not q or (modo == "description" and len(q) < 2):
+        return {"products": [], "more": False}
+    products, more = product_lookup(db, q, modo)
+    return {"products": [{k: p[k] for k in ("code", "description", "unit", "barcode", "catalog_barcode")} for p in products if p.get("catalog_barcode")], "more": more}
 
 
 @app.get("/admin/cotacoes/{quote_id}", response_class=HTMLResponse)
@@ -1021,15 +1056,12 @@ async def supplier_save_quote(quote_id: int, request: Request, db: Session = Dep
             if not price_raw:
                 continue
             has_response = True
-            price = parse_decimal(price_raw)
-            factor = parse_decimal(form.get(f"factor_{item.id}") or "1")
-            if price < 0 or factor <= 0:
-                raise ValueError(f"Valor inválido no item {item.description}")
+            unit, factor, price = validate_quote_price(form, item, parse_decimal)
             response = db.scalar(select(QuoteResponse).where(and_(QuoteResponse.quote_item_id == item.id, QuoteResponse.supplier_id == user.id)))
             if not response:
                 response = QuoteResponse(quote_item_id=item.id, supplier_id=user.id, offered_price=price)
                 db.add(response)
-            response.offered_unit = str(form.get(f"unit_{item.id}") or item.base_unit).strip().upper()
+            response.offered_unit = unit
             response.base_units_per_offered_unit = factor
             response.offered_price = price
             response.brand = str(form.get(f"brand_{item.id}") or "").strip() or None
