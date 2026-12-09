@@ -1,0 +1,35 @@
+{% extends 'base.html' %}
+{% block title %}Editar cotação{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Editar cotação</h1><p class="muted">Altere os dados da cotação existente.</p></div></div>
+<div class="card">
+{% if error %}<div class="alert">{{ error }}</div>{% endif %}
+<form id="quote-form" data-user="{{ user.id }}" data-edit="{{ quote.id }}" method="post" enctype="multipart/form-data" class="stack">
+<label>Nome da cotação<input name="title" value="{{ quote.title }}" required maxlength="180"></label>
+<label>Data e hora limite<input type="datetime-local" name="deadline" value="{{ quote.deadline.strftime('%Y-%m-%dT%H:%M') }}" required></label>
+{% if locked %}<div class="info">Cotação encerrada, com propostas ou pedidos: somente nome e prazo podem ser alterados. Os registros existentes serão preservados.</div>{% else %}
+<input type="hidden" name="edit_structure" value="1">
+<fieldset><legend>Produtos já incluídos</legend><div class="table-wrap"><table><thead><tr><th>Manter</th><th>Produto</th><th>Quantidade</th></tr></thead><tbody>{% for i in quote.items %}<tr><td><input type="checkbox" name="keep_{{ i.id }}" value="1" checked aria-label="Manter {{ i.description }}"></td><td>{{ i.code }} — {{ i.description }} ({{ i.base_unit }})</td><td><input name="qty_{{ i.id }}" value="{{ i.requested_qty }}" inputmode="decimal" aria-label="Quantidade de {{ i.description }}"></td></tr>{% endfor %}</tbody></table></div><small>Desmarque um produto para removê-lo ao salvar.</small></fieldset>
+<fieldset><legend>Produtos do cadastro de baixas</legend>
+<div class="loss-scan-row"><input id="product-search" placeholder="Código ou nome do produto" autocomplete="off" maxlength="255"><button type="button" id="search-button">Buscar</button><button type="button" id="open-camera" class="primary">Câmera</button></div>
+<p id="lookup-status" role="status" aria-live="polite">Leia um código ou busque pelo nome.</p><div id="quote-results" class="stack"></div>
+<input type="hidden" name="catalog_items" id="catalog-items" value="[]">
+<div class="table-wrap"><table><thead><tr><th>Produto</th><th>Quantidade</th><th></th></tr></thead><tbody id="quote-selected"></tbody></table></div>
+<small>Novos produtos serão acrescentados aos existentes.</small></fieldset>
+<fieldset><legend>Fornecedores</legend><div class="checks">{% for s in suppliers %}<label class="check"><input type="checkbox" name="suppliers" value="{{ s.id }}" {% if s.id in supplier_ids %}checked{% endif %}> <span>{{ s.company_name or s.name }} — {{ s.email }}</span></label>{% else %}<p>Cadastre fornecedores primeiro.</p>{% endfor %}</div></fieldset>
+{% endif %}<div class="action-row"><a class="button" href="/admin">Voltar às cotações</a><button class="primary">Salvar alterações</button></div>
+</form></div>
+{% if not locked %}<link rel="stylesheet" href="/static/barcode_camera.css?v=736">
+<dialog id="barcode-camera" class="camera-dialog" aria-labelledby="camera-title">
+  <div class="camera-heading"><h2 id="camera-title">Ler código de barras</h2><button type="button" id="camera-close" aria-label="Fechar câmera">✕</button></div>
+  <p class="muted camera-instructions">Aponte a câmera traseira para um único código. A leitura ocorre no celular quando disponível, ou no servidor do sistema, sem armazenar imagens.</p>
+  <div class="camera-preview" id="camera-preview" hidden><video id="camera-video" autoplay muted playsinline></video><div class="camera-guide" aria-hidden="true"></div></div>
+  <label id="camera-zoom" hidden>Zoom da câmera <input id="camera-zoom-range" type="range" aria-label="Zoom da câmera"></label>
+  <p id="camera-status" role="status" aria-live="polite">Solicitando acesso à câmera…</p>
+  <div id="camera-codes" class="action-row" hidden></div>
+  <div class="camera-actions"><button type="button" id="camera-restart">Ativar câmera</button><button type="button" id="camera-torch" hidden>Lanterna</button><button type="button" id="camera-photo">Tirar foto / escolher imagem</button></div>
+  <input type="file" id="camera-file" accept="image/*" capture="environment" hidden>
+  <p class="muted camera-instructions">Se a câmera não abrir, permita o acesso nas configurações do navegador ou use uma foto nítida do código.</p>
+</dialog>
+<script src="/static/quote_catalog.js?v=735" defer></script><script src="/static/barcode_camera.js?v=736" defer></script>
+{% endif %}{% endblock %}

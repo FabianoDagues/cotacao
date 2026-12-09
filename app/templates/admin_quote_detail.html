@@ -1,6 +1,12 @@
 {% extends 'base.html' %}
 {% block title %}{{ quote.title }}{% endblock %}
 {% block content %}
+{% if request.query_params.get('rascunho_criado') %}
+<script>
+(()=>{try{const key='cotacao-rascunho-v1:'+{{ user.id|tojson }}, saved=JSON.parse(localStorage.getItem(key)||'null'), token=new URLSearchParams(location.search).get('rascunho_criado');if(saved && saved.token===token)localStorage.removeItem(key);}catch(e){}})();
+</script>
+{% endif %}
+{% if request.query_params.get("editado") == "1" %}<div class="info">Cotação atualizada com sucesso.</div>{% endif %}
 <div class="page-head">
   <div>
     <h1>{{ quote.title }}</h1>

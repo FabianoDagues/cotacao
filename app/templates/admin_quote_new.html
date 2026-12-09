@@ -4,10 +4,12 @@
 <div class="page-head"><div><h1>Nova cotação</h1><p class="muted">Adicione produtos pelo cadastro, pela câmera ou por planilha e escolha os fornecedores convidados.</p></div></div>
 <div class="card">
 {% if error %}<div class="alert">{{ error }}</div>{% endif %}
-<form method="post" enctype="multipart/form-data" class="stack">
+<form id="quote-form" data-user="{{ user.id }}" method="post" enctype="multipart/form-data" class="stack">
+<div class="info"><strong>Rascunho da cotação</strong><p id="draft-status" role="status" aria-live="polite">Preparando salvamento automático neste navegador...</p><div class="action-row"><button type="button" id="draft-save">Salvar rascunho</button><button type="button" id="draft-discard">Descartar rascunho</button></div></div>
+<input type="hidden" name="draft_token" id="draft-token" value="">
 <label>Nome da cotação<input name="title" value="{{ draft_title or '' }}" placeholder="Ex.: Materiais de escritório - setembro" required></label>
 <label>Data e hora limite<input type="datetime-local" name="deadline" value="{{ draft_deadline or '' }}" required></label>
-<label>Planilha de produtos<input type="file" name="product_file" accept=".xlsx,.csv"><small>Colunas aceitas: Código, Produto, Quantidade, Unidade.</small></label>
+<label>Planilha de produtos<input type="file" name="product_file" accept=".xlsx,.csv"><small>Colunas aceitas: Código, Produto, Quantidade, Unidade.</small></label><button type="button" id="draft-remove-file">Remover planilha</button>
 <fieldset><legend>Produtos do cadastro de baixas</legend>
 <div class="loss-scan-row"><input id="product-search" placeholder="Código ou nome do produto" autocomplete="off" maxlength="255"><button type="button" id="search-button">Buscar</button><button type="button" id="open-camera" class="primary">Câmera</button></div>
 <p id="lookup-status" role="status" aria-live="polite">Leia um código ou busque pelo nome.</p><div id="quote-results" class="stack"></div>
@@ -15,18 +17,19 @@
 <div class="table-wrap"><table><thead><tr><th>Produto</th><th>Quantidade</th><th></th></tr></thead><tbody id="quote-selected"></tbody></table></div>
 <small>Produtos selecionados serão somados aos itens da planilha, se enviada. Evite incluir o mesmo produto nas duas fontes.</small></fieldset>
 <fieldset><legend>Fornecedores</legend><div class="checks">{% for s in suppliers %}<label class="check"><input type="checkbox" name="suppliers" value="{{ s.id }}" {% if draft_suppliers and s.id in draft_suppliers %}checked{% endif %}> <span>{{ s.company_name or s.name }} — {{ s.email }}</span></label>{% else %}<p>Cadastre fornecedores primeiro.</p>{% endfor %}</div></fieldset>
-<button class="primary">Criar cotação</button>
+<div class="action-row"><a class="button" href="/admin">Voltar às cotações</a><button class="primary">Criar cotação</button></div>
 </form></div>
-<link rel="stylesheet" href="/static/barcode_camera.css?v=715">
+<link rel="stylesheet" href="/static/barcode_camera.css?v=736">
 <dialog id="barcode-camera" class="camera-dialog" aria-labelledby="camera-title">
   <div class="camera-heading"><h2 id="camera-title">Ler código de barras</h2><button type="button" id="camera-close" aria-label="Fechar câmera">✕</button></div>
-  <p class="muted camera-instructions">Aponte a câmera traseira para um único código. A imagem é processada no servidor do sistema e não é armazenada.</p>
+  <p class="muted camera-instructions">Aponte a câmera traseira para um único código. A leitura ocorre no celular quando disponível, ou no servidor do sistema, sem armazenar imagens.</p>
   <div class="camera-preview" id="camera-preview" hidden><video id="camera-video" autoplay muted playsinline></video><div class="camera-guide" aria-hidden="true"></div></div>
+  <label id="camera-zoom" hidden>Zoom da câmera <input id="camera-zoom-range" type="range" aria-label="Zoom da câmera"></label>
   <p id="camera-status" role="status" aria-live="polite">Solicitando acesso à câmera…</p>
   <div id="camera-codes" class="action-row" hidden></div>
   <div class="camera-actions"><button type="button" id="camera-restart">Ativar câmera</button><button type="button" id="camera-torch" hidden>Lanterna</button><button type="button" id="camera-photo">Tirar foto / escolher imagem</button></div>
   <input type="file" id="camera-file" accept="image/*" capture="environment" hidden>
   <p class="muted camera-instructions">Se a câmera não abrir, permita o acesso nas configurações do navegador ou use uma foto nítida do código.</p>
 </dialog>
-<script src="/static/quote_catalog.js?v=732" defer></script><script src="/static/barcode_camera.js?v=716" defer></script>
+<script src="/static/quote_catalog.js?v=735" defer></script><script src="/static/barcode_camera.js?v=736" defer></script>
 {% endblock %}

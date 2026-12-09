@@ -15,15 +15,16 @@
   <details><summary>Observação (opcional)</summary><textarea name="notes" maxlength="4000" rows="2">{{values.get('notes') or ''}}</textarea></details>
   <div class="loss-bottom"><div class="loss-total"><small>Custo total da baixa</small><strong id="loss-total">—</strong></div><div class="form-actions"><a class="button" href="/admin/baixas">Voltar</a>{% if row %}<button name="action" value="save" class="primary">Salvar alteração</button>{% else %}<button name="action" value="next" class="primary" {% if not dept or not dept.active %}disabled{% endif %}>Salvar e próximo produto</button>{% endif %}</div></div>
 </form>
-<link rel="stylesheet" href="/static/barcode_camera.css?v=715">
+<link rel="stylesheet" href="/static/barcode_camera.css?v=736">
 <dialog id="barcode-camera" class="camera-dialog" aria-labelledby="camera-title">
   <div class="camera-heading"><h2 id="camera-title">Ler código de barras</h2><button type="button" id="camera-close" aria-label="Fechar câmera">✕</button></div>
-  <p class="muted camera-instructions">Aponte a câmera traseira para um único código. A imagem é processada no servidor do sistema e não é armazenada.</p>
+  <p class="muted camera-instructions">Aponte a câmera traseira para um único código. A leitura ocorre no celular quando disponível, ou no servidor do sistema, sem armazenar imagens.</p>
   <div class="camera-preview" id="camera-preview" hidden><video id="camera-video" autoplay muted playsinline></video><div class="camera-guide" aria-hidden="true"></div></div>
+  <label id="camera-zoom" hidden>Zoom da câmera <input id="camera-zoom-range" type="range" aria-label="Zoom da câmera"></label>
   <p id="camera-status" role="status" aria-live="polite">Solicitando acesso à câmera…</p>
   <div id="camera-codes" class="action-row" hidden></div>
   <div class="camera-actions"><button type="button" id="camera-restart">Ativar câmera</button><button type="button" id="camera-torch" hidden>Lanterna</button><button type="button" id="camera-photo">Tirar foto / escolher imagem</button></div>
   <input type="file" id="camera-file" accept="image/*" capture="environment" hidden>
   <p class="muted camera-instructions">Se a câmera não abrir, permita o acesso nas configurações do navegador ou use uma foto nítida do código.</p>
 </dialog>
-<script src="/static/product_write_off.js?v=715" defer></script><script src="/static/barcode_camera.js?v=716" defer></script>{% endblock %}
+<script src="/static/product_write_off.js?v=715" defer></script><script src="/static/barcode_camera.js?v=736" defer></script>{% endblock %}

@@ -1,7 +1,7 @@
 """Leitura de códigos em imagens de câmera; nenhum arquivo é persistido."""
 import io
 from threading import BoundedSemaphore
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageOps, ImageFilter, UnidentifiedImageError
 from pyzbar.pyzbar import decode, ZBarSymbol
 
 MAX_BYTES = 900_000
@@ -23,7 +23,14 @@ def read_codes(raw: bytes) -> list[str]:
                 raise CameraImageError('Resolução da imagem muito alta.')
             image = ImageOps.exif_transpose(source).convert('L')
             codes = set()
-            for result in decode(image, symbols=SYMBOLS):
+            # Tenta a imagem original primeiro; melhora contraste e nitidez apenas se necessário.
+            results = decode(image, symbols=SYMBOLS)
+            if not results:
+                enhanced = ImageOps.autocontrast(image, cutoff=1).filter(ImageFilter.UnsharpMask(radius=2, percent=150, threshold=3))
+                results = decode(enhanced, symbols=SYMBOLS)
+            if not results:
+                results = decode(ImageOps.invert(enhanced), symbols=SYMBOLS)
+            for result in results:
                 try:
                     value = result.data.decode('ascii')
                 except UnicodeDecodeError:

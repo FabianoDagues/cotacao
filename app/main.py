@@ -512,6 +512,7 @@ def create_quote(
     product_file: Optional[UploadFile] = File(None),
     catalog_items: str = Form("[]"),
     db: Session = Depends(get_db),
+    draft_token: str = Form(""),
 ):
     user = require_role(request, db, "admin")
     all_suppliers = db.scalars(select(User).where(and_(User.role == "supplier", User.active == True)).order_by(User.company_name)).all()
@@ -562,7 +563,8 @@ def create_quote(
         if imported == 0:
             raise ValueError("Nenhum produto válido encontrado. Use colunas: Código, Produto, Quantidade e Unidade.")
         db.commit()
-        return RedirectResponse(f"/admin/cotacoes/{quote.id}", 303)
+        token = draft_token if isinstance(draft_token, str) and re.fullmatch(r"[a-zA-Z0-9-]{1,80}", draft_token) else ""
+        return RedirectResponse(f"/admin/cotacoes/{quote.id}" + (f"?rascunho_criado={token}" if token else ""), 303)
     except (ValueError, InvalidOperation) as exc:
         db.rollback()
         return templates.TemplateResponse(request, "admin_quote_new.html", {"user": user, "suppliers": all_suppliers, "error": str(exc), "draft_title": title, "draft_deadline": deadline, "draft_suppliers": suppliers, "draft_catalog": catalog_items}, status_code=400)
@@ -578,6 +580,94 @@ def quote_catalog_search(request: Request, q: str = "", modo: str = "description
         return {"products": [], "more": False}
     products, more = product_lookup(db, q, modo)
     return {"products": [{k: p[k] for k in ("code", "description", "unit", "barcode", "catalog_barcode")} for p in products if p.get("catalog_barcode")], "more": more}
+
+
+def quote_edit_locked(db, quote):
+    return (now_local() > quote.deadline or
+            db.scalar(select(QuoteSupplier.id).where(QuoteSupplier.quote_id == quote.id, QuoteSupplier.submitted_at.is_not(None)).limit(1)) is not None or
+            db.scalar(select(QuoteResponse.id).join(QuoteItem).where(QuoteItem.quote_id == quote.id).limit(1)) is not None or
+            db.scalar(select(PurchaseOrder.id).where(PurchaseOrder.quote_id == quote.id).limit(1)) is not None)
+
+
+def quote_edit_context(db, request, user, quote, error=None):
+    ids = db.scalars(select(QuoteSupplier.supplier_id).where(QuoteSupplier.quote_id == quote.id)).all()
+    suppliers = db.scalars(select(User).where(User.role == "supplier", (User.active == True) | User.id.in_(ids)).order_by(User.company_name)).all()
+    return templates.TemplateResponse(request, "admin_quote_edit.html", {"user": user, "quote": quote, "suppliers": suppliers, "supplier_ids": ids, "locked": quote_edit_locked(db, quote), "error": error}, status_code=400 if error else 200)
+
+
+@app.get("/admin/cotacoes/{quote_id}/editar", response_class=HTMLResponse)
+def edit_quote_page(quote_id: int, request: Request, db: Session = Depends(get_db)):
+    user = require_role(request, db, "admin")
+    quote = db.get(Quote, quote_id)
+    if not quote:
+        raise HTTPException(404)
+    return quote_edit_context(db, request, user, quote)
+
+
+@app.post("/admin/cotacoes/{quote_id}/editar")
+async def edit_quote_save(quote_id: int, request: Request, db: Session = Depends(get_db)):
+    user = require_role(request, db, "admin")
+    form = await request.form()
+    quote = db.scalar(select(Quote).where(Quote.id == quote_id).with_for_update())
+    if not quote:
+        raise HTTPException(404)
+    try:
+        title = str(form.get("title", "")).strip()
+        deadline = datetime.fromisoformat(str(form.get("deadline", "")))
+        if not title or len(title) > 180 or deadline.tzinfo is not None:
+            raise ValueError("Confira o nome e o prazo da cotação.")
+        if form.get("edit_structure") == "1" and not quote_edit_locked(db, quote):
+            def quantity(value):
+                q = parse_decimal(value)
+                if not q.is_finite() or q <= 0 or q >= Decimal("10000000000") or q != q.quantize(Decimal("0.0001")):
+                    raise ValueError("Informe quantidades positivas com até quatro casas decimais.")
+                return q
+            existing = list(quote.items)
+            kept = [i for i in existing if str(form.get(f"keep_{i.id}", "")) == "1"]
+            for i in kept:
+                i.requested_qty = quantity(form.get(f"qty_{i.id}"))
+            selected = json.loads(str(form.get("catalog_items", "[]")))
+            if not isinstance(selected, list) or len(selected) > 2000:
+                raise ValueError("Seleção inválida.")
+            codes = {i.code for i in kept if i.code}
+            additions = []
+            for entry in selected:
+                if not isinstance(entry, dict) or not isinstance(entry.get("key"), str):
+                    raise ValueError("Produto inválido.")
+                product = db.get(CatalogProduct, entry["key"])
+                if not product or (product.code or product.barcode) in codes:
+                    raise ValueError("Produto não localizado ou já incluído.")
+                code = product.code or product.barcode
+                codes.add(code)
+                additions.append(QuoteItem(quote_id=quote.id, code=code, description=product.description, requested_qty=quantity(entry.get("qty")), base_unit=product.unit))
+            if not kept and not additions:
+                raise ValueError("Mantenha ao menos um produto.")
+            links = db.scalars(select(QuoteSupplier).where(QuoteSupplier.quote_id == quote.id)).all()
+            previous = {link.supplier_id for link in links}
+            ids = {int(v) for v in form.getlist("suppliers")}
+            if not ids:
+                raise ValueError("Selecione ao menos um fornecedor.")
+            for sid in ids - previous:
+                supplier = db.get(User, sid)
+                if not supplier or supplier.role != "supplier" or not supplier.active:
+                    raise ValueError("Fornecedor inválido ou inativo.")
+                db.add(QuoteSupplier(quote_id=quote.id, supplier_id=sid))
+            for link in links:
+                if link.supplier_id not in ids:
+                    db.delete(link)
+            for i in existing:
+                if i not in kept:
+                    db.delete(i)
+            db.add_all(additions)
+        elif form.get("edit_structure") == "1":
+            raise ValueError("A cotação recebeu propostas, foi encerrada ou possui pedido. Reabra a edição para alterar somente nome e prazo.")
+        quote.title = title
+        quote.deadline = deadline
+        db.commit()
+        return RedirectResponse(f"/admin/cotacoes/{quote.id}?editado=1", 303)
+    except (ValueError, InvalidOperation, TypeError) as exc:
+        db.rollback()
+        return quote_edit_context(db, request, user, quote, str(exc))
 
 
 @app.get("/admin/cotacoes/{quote_id}", response_class=HTMLResponse)
@@ -1034,13 +1124,14 @@ async def supplier_save_quote(quote_id: int, request: Request, db: Session = Dep
     user = require_role(request, db, "supplier")
     if user.must_change_password:
         return RedirectResponse("/fornecedor/alterar-senha", 303)
+    form = await request.form()
+    db.scalar(select(Quote).where(Quote.id == quote_id).with_for_update())
     allowed = db.scalar(select(QuoteSupplier).where(and_(QuoteSupplier.quote_id == quote_id, QuoteSupplier.supplier_id == user.id)))
     quote = db.scalar(select(Quote).where(Quote.id == quote_id).options(selectinload(Quote.items)))
     if not allowed or not quote:
         raise HTTPException(403)
     if now_local() > quote.deadline:
         raise HTTPException(403, "O prazo desta cotação foi encerrado.")
-    form = await request.form()
     try:
         item_ids = [item.id for item in quote.items]
         has_response = bool(
