@@ -43,13 +43,13 @@
   <div class="participant-head">
     <div>
       <h2>Fornecedores da cotação</h2>
-      <p class="muted">Acompanhe quem já enviou e abra o fechamento por fornecedor.</p>
+      <p class="muted">Acompanhe quem já enviou e abra o fechamento por fornecedor. Para avisar, clique em WhatsApp, selecione o contato e envie a mensagem pronta.</p>
     </div>
   </div>
 
   <div class="table-wrap participant-table-wrap">
     <table>
-      <thead><tr><th>Fornecedor</th><th>E-mail</th><th>Status da cotação</th><th>Último envio</th><th>Fechamento</th></tr></thead>
+      <thead><tr><th>Fornecedor</th><th>E-mail</th><th>Status da cotação</th><th>Último envio</th><th>Fechamento</th><th>WhatsApp</th></tr></thead>
       <tbody>
       {% for row in participants %}
         <tr>
@@ -58,9 +58,10 @@
           <td>{% if row.submitted_at %}<span class="badge open">Enviado</span>{% else %}<span class="badge pending">Pendente</span>{% endif %}</td>
           <td>{% if row.submitted_at %}{{ row.submitted_at.strftime('%d/%m/%Y %H:%M') }}{% else %}—{% endif %}</td>
           <td><a class="button compact" href="/admin/cotacoes/{{ quote.id }}/pedidos/{{ row.supplier.id }}">Fechamento / pedido</a></td>
+          <td>{% if now <= quote.deadline and row.supplier.active %}<a class="button compact" href="{{ row.whatsapp_url }}" target="_blank" rel="noopener noreferrer">Avisar via WhatsApp</a>{% else %}—{% endif %}</td>
         </tr>
       {% else %}
-        <tr><td colspan="5">Nenhum fornecedor vinculado.</td></tr>
+        <tr><td colspan="6">Nenhum fornecedor vinculado.</td></tr>
       {% endfor %}
       </tbody>
     </table>

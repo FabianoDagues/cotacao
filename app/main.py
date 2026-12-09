@@ -503,6 +503,52 @@ def pick(row, *keys):
     return None
 
 
+def quote_quantity(value):
+    q = parse_decimal(value)
+    if not q.is_finite() or q <= 0 or q >= Decimal("10000000000") or q != q.quantize(Decimal("0.0001")):
+        raise ValueError("Informe quantidades positivas com até quatro casas decimais.")
+    return q
+
+
+def quote_manual_product(db, entry):
+    code = str(entry.get("code") or "").strip()
+    description = str(entry.get("description") or "").strip()
+    unit = str(entry.get("unit") or "").strip().upper()
+    if len(code) > 80 or not description or len(description) > 255 or not unit or len(unit) > 40 or any(c.isspace() for c in code):
+        raise ValueError("Confira código, descrição e unidade do produto manual.")
+    if code:
+        matches, more = product_lookup(db, code, "code")
+        if more or any(normalize_product_search(m["description"]) != normalize_product_search(description) or m["unit"].upper() != unit for m in matches):
+            raise ValueError(f"Código {code} já identifica outro produto. Confira o cadastro.")
+        catalog = [m for m in matches if m.get("catalog_barcode")]
+        if len(catalog) > 1:
+            raise ValueError(f"Código {code} ambíguo no cadastro.")
+        if catalog:
+            return db.get(CatalogProduct, catalog[0]["catalog_barcode"])
+    if entry.get("remember") is True:
+        if not code or not code.strip("0") or str(entry.get("cost") or "").strip() == "":
+            raise ValueError("Para salvar no cadastro geral, informe código de barras e custo unitário.")
+        cost = parse_decimal(entry.get("cost"))
+        if not cost.is_finite() or cost < 0 or cost >= Decimal("10000000000") or cost != cost.quantize(Decimal("0.0001")):
+            raise ValueError("Custo unitário inválido.")
+        product = CatalogProduct(barcode=code, code=code, description=description, unit=unit, unit_cost=cost)
+        db.add(product); db.flush()
+        return product
+    from types import SimpleNamespace
+    return SimpleNamespace(code=code, barcode=code, source_barcode=None, description=description, unit=unit)
+
+
+def quote_selected_product(db, entry):
+    if not isinstance(entry, dict) or not isinstance(entry.get("key"), str):
+        raise ValueError("Produto inválido.")
+    if entry.get("manual") is True:
+        return quote_manual_product(db, entry)
+    product = db.get(CatalogProduct, entry["key"])
+    if not product:
+        raise ValueError("Produto não localizado no cadastro.")
+    return product
+
+
 @app.post("/admin/cotacoes/nova")
 def create_quote(
     request: Request,
@@ -529,16 +575,17 @@ def create_quote(
                 if not isinstance(entry, dict) or not isinstance(entry.get("key"), str):
                     raise ValueError()
                 key = entry["key"]
-                product = db.get(CatalogProduct, key)
-                qty = parse_decimal(entry.get("qty"))
+                product = quote_selected_product(db, entry)
+                qty = quote_quantity(entry.get("qty"))
                 if not product or key in seen or not qty.is_finite() or qty <= 0 or qty >= Decimal("10000000000") or qty != qty.quantize(Decimal("0.0001")):
                     raise ValueError()
-                if (product.code or product.barcode) in file_codes:
+                if (product.code or product.barcode) and (product.code or product.barcode) in file_codes:
                     raise ValueError("Produto já está na planilha.")
                 seen.add(key)
+                if product.code or product.barcode: file_codes.add(product.code or product.barcode)
                 rows.append({"codigo": product.code or product.barcode, "produto": product.description, "quantidade": qty, "unidade": product.unit})
-        except (ValueError, InvalidOperation, TypeError):
-            raise ValueError("Confira os produtos selecionados, evite duplicar itens da planilha e use quantidades positivas com até 4 casas decimais.")
+        except (ValueError, InvalidOperation, TypeError) as exc:
+            raise ValueError(str(exc) or "Confira os produtos selecionados, evite duplicar itens da planilha e use quantidades positivas com até 4 casas decimais.")
         if not rows:
             raise ValueError("Adicione produtos pelo cadastro ou envie uma planilha.")
         if not suppliers:
@@ -565,9 +612,9 @@ def create_quote(
         db.commit()
         token = draft_token if isinstance(draft_token, str) and re.fullmatch(r"[a-zA-Z0-9-]{1,80}", draft_token) else ""
         return RedirectResponse(f"/admin/cotacoes/{quote.id}" + (f"?rascunho_criado={token}" if token else ""), 303)
-    except (ValueError, InvalidOperation) as exc:
+    except (ValueError, InvalidOperation, IntegrityError) as exc:
         db.rollback()
-        return templates.TemplateResponse(request, "admin_quote_new.html", {"user": user, "suppliers": all_suppliers, "error": str(exc), "draft_title": title, "draft_deadline": deadline, "draft_suppliers": suppliers, "draft_catalog": catalog_items}, status_code=400)
+        return templates.TemplateResponse(request, "admin_quote_new.html", {"user": user, "suppliers": all_suppliers, "error": "Conflito no cadastro; confira os produtos e tente novamente." if isinstance(exc, IntegrityError) else str(exc), "draft_title": title, "draft_deadline": deadline, "draft_suppliers": suppliers, "draft_catalog": catalog_items}, status_code=400)
 
 
 @app.get("/admin/cotacoes/buscar-produtos")
@@ -589,10 +636,14 @@ def quote_edit_locked(db, quote):
             db.scalar(select(PurchaseOrder.id).where(PurchaseOrder.quote_id == quote.id).limit(1)) is not None)
 
 
+def quote_can_append(db, quote):
+    return now_local() <= quote.deadline and db.scalar(select(PurchaseOrder.id).where(PurchaseOrder.quote_id == quote.id).limit(1)) is None
+
+
 def quote_edit_context(db, request, user, quote, error=None):
     ids = db.scalars(select(QuoteSupplier.supplier_id).where(QuoteSupplier.quote_id == quote.id)).all()
     suppliers = db.scalars(select(User).where(User.role == "supplier", (User.active == True) | User.id.in_(ids)).order_by(User.company_name)).all()
-    return templates.TemplateResponse(request, "admin_quote_edit.html", {"user": user, "quote": quote, "suppliers": suppliers, "supplier_ids": ids, "locked": quote_edit_locked(db, quote), "error": error}, status_code=400 if error else 200)
+    return templates.TemplateResponse(request, "admin_quote_edit.html", {"user": user, "quote": quote, "suppliers": suppliers, "supplier_ids": ids, "locked": quote_edit_locked(db, quote), "can_append": quote_can_append(db, quote), "error": error}, status_code=400 if error else 200)
 
 
 @app.get("/admin/cotacoes/{quote_id}/editar", response_class=HTMLResponse)
@@ -616,35 +667,74 @@ async def edit_quote_save(quote_id: int, request: Request, db: Session = Depends
         deadline = datetime.fromisoformat(str(form.get("deadline", "")))
         if not title or len(title) > 180 or deadline.tzinfo is not None:
             raise ValueError("Confira o nome e o prazo da cotação.")
-        if form.get("edit_structure") == "1" and not quote_edit_locked(db, quote):
+        if form.get("edit_structure") == "1" and (not quote_edit_locked(db, quote) or (form.get("append_only") == "1" and quote_can_append(db, quote))):
+            append_only = quote_edit_locked(db, quote)
             def quantity(value):
                 q = parse_decimal(value)
                 if not q.is_finite() or q <= 0 or q >= Decimal("10000000000") or q != q.quantize(Decimal("0.0001")):
                     raise ValueError("Informe quantidades positivas com até quatro casas decimais.")
                 return q
             existing = list(quote.items)
-            kept = [i for i in existing if str(form.get(f"keep_{i.id}", "")) == "1"]
-            for i in kept:
-                i.requested_qty = quantity(form.get(f"qty_{i.id}"))
+            kept = existing[:] if append_only else [i for i in existing if str(form.get(f"keep_{i.id}", "")) == "1"]
+            if not append_only:
+                for i in kept:
+                    i.requested_qty = quantity(form.get(f"qty_{i.id}"))
             selected = json.loads(str(form.get("catalog_items", "[]")))
             if not isinstance(selected, list) or len(selected) > 2000:
                 raise ValueError("Seleção inválida.")
-            codes = {i.code for i in kept if i.code}
             additions = []
             for entry in selected:
                 if not isinstance(entry, dict) or not isinstance(entry.get("key"), str):
                     raise ValueError("Produto inválido.")
-                product = db.get(CatalogProduct, entry["key"])
-                if not product or (product.code or product.barcode) in codes:
-                    raise ValueError("Produto não localizado ou já incluído.")
+                product = quote_selected_product(db, entry)
                 code = product.code or product.barcode
-                codes.add(code)
-                additions.append(QuoteItem(quote_id=quote.id, code=code, description=product.description, requested_qty=quantity(entry.get("qty")), base_unit=product.unit))
+                extra_qty = quantity(entry.get("qty"))
+                product_codes = {code, product.barcode}
+                if product.source_barcode and product.source_barcode.strip("0"):
+                    product_codes.add(product.source_barcode)
+                matches = [i for i in kept + additions if (i.code and i.code in product_codes) or (not code and not i.code and normalize_product_search(i.description) == normalize_product_search(product.description) and i.base_unit.upper() == product.unit.upper())]
+                if len(matches) > 1:
+                    raise ValueError(f"Produto {code} tem mais de um item existente. Ajuste as quantidades diretamente na lista.")
+                if matches:
+                    item = matches[0]
+                    if item.base_unit.strip().upper() != product.unit.strip().upper():
+                        raise ValueError(f"Produto {code} tem unidade diferente do cadastro. Ajuste a quantidade diretamente na lista.")
+                    if not append_only or item in additions:
+                        item.requested_qty = quantity(item.requested_qty + extra_qty)
+                else:
+                    additions.append(QuoteItem(quote_id=quote.id, code=code, description=product.description, requested_qty=extra_qty, base_unit=product.unit))
+            upload = form.get("product_file")
+            if upload and getattr(upload, "filename", ""):
+                try:
+                    imported_rows = read_product_rows(upload)
+                except Exception as exc:
+                    raise ValueError("Não foi possível ler a planilha. Use o modelo XLSX ou CSV.") from exc
+                seen_file = set()
+                for row in imported_rows:
+                    code = str(pick(row, "codigo", "código", "cod", "sku") or "").strip()
+                    desc = str(pick(row, "produto", "descricao", "descrição", "item") or "").strip()
+                    unit = str(pick(row, "unidade", "un", "und") or "UN").strip().upper()
+                    if not desc and not code: continue
+                    if not desc or len(desc)>255 or len(code)>80 or len(unit)>40:
+                        raise ValueError("Produto inválido na planilha.")
+                    qty = quantity(pick(row, "quantidade", "qtd", "qtde"))
+                    key = ("code", code) if code else ("desc", normalize_product_search(desc), unit)
+                    if key in seen_file:
+                        raise ValueError(f"Produto repetido na planilha: {code or desc}.")
+                    seen_file.add(key)
+                    matches = [i for i in kept + additions if (i.code == code if code else not i.code and normalize_product_search(i.description)==normalize_product_search(desc) and i.base_unit==unit)]
+                    if len(matches)>1 or (matches and (matches[0].base_unit.upper()!=unit or normalize_product_search(matches[0].description)!=normalize_product_search(desc))):
+                        raise ValueError(f"Produto ambíguo ou com unidade diferente: {code or desc}.")
+                    if matches:
+                        if not append_only or matches[0] in additions:
+                            matches[0].requested_qty = qty
+                    else:
+                        additions.append(QuoteItem(quote_id=quote.id, code=code, description=desc, requested_qty=qty, base_unit=unit))
             if not kept and not additions:
                 raise ValueError("Mantenha ao menos um produto.")
             links = db.scalars(select(QuoteSupplier).where(QuoteSupplier.quote_id == quote.id)).all()
             previous = {link.supplier_id for link in links}
-            ids = {int(v) for v in form.getlist("suppliers")}
+            ids = previous if append_only else {int(v) for v in form.getlist("suppliers")}
             if not ids:
                 raise ValueError("Selecione ao menos um fornecedor.")
             for sid in ids - previous:
@@ -659,15 +749,23 @@ async def edit_quote_save(quote_id: int, request: Request, db: Session = Depends
                 if i not in kept:
                     db.delete(i)
             db.add_all(additions)
+            if append_only and additions:
+                for link in links:
+                    link.submitted_at = None
         elif form.get("edit_structure") == "1":
             raise ValueError("A cotação recebeu propostas, foi encerrada ou possui pedido. Reabra a edição para alterar somente nome e prazo.")
         quote.title = title
         quote.deadline = deadline
         db.commit()
         return RedirectResponse(f"/admin/cotacoes/{quote.id}?editado=1", 303)
-    except (ValueError, InvalidOperation, TypeError) as exc:
+    except (ValueError, InvalidOperation, TypeError, IntegrityError) as exc:
         db.rollback()
-        return quote_edit_context(db, request, user, quote, str(exc))
+        return quote_edit_context(db, request, user, quote, "Conflito no cadastro; confira os produtos e tente novamente." if isinstance(exc, IntegrityError) else str(exc))
+
+
+def quote_whatsapp_url(base_url, quote, supplier):
+    message = f"Olá, {supplier.name}! Mercado Sanenge: cotação {quote.title}. Prazo: {quote.deadline:%d/%m/%Y %H:%M}. Acesse com seu login: {str(base_url).rstrip('/')}/fornecedor/cotacoes/{quote.id}"
+    return "https://wa.me/?" + urlencode({"text": message})
 
 
 @app.get("/admin/cotacoes/{quote_id}", response_class=HTMLResponse)
@@ -695,7 +793,7 @@ def admin_quote_detail(quote_id: int, request: Request, db: Session = Depends(ge
     for link in quote_supplier_links:
         supplier = supplier_map.get(link.supplier_id)
         if supplier:
-            participants.append({"supplier": supplier, "submitted_at": link.submitted_at})
+            participants.append({"supplier": supplier, "submitted_at": link.submitted_at, "whatsapp_url": quote_whatsapp_url(request.base_url, quote, supplier)})
     participants.sort(key=lambda row: ((row["supplier"].company_name or row["supplier"].name or "").lower()))
     suppliers = [row["supplier"] for row in participants]
     sent_participants = [row for row in participants if row["submitted_at"] is not None]
