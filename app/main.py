@@ -1262,9 +1262,7 @@ async def supplier_save_quote(quote_id: int, request: Request, db: Session = Dep
             response.offered_unit = unit
             response.base_units_per_offered_unit = factor
             response.offered_price = price
-            response.brand = str(form.get(f"brand_{item.id}") or "").strip() or None
-            dd = str(form.get(f"delivery_{item.id}") or "").strip()
-            response.delivery_days = int(dd) if dd.isdigit() else None
+            # Marca e entrega não são mais solicitadas; preservar o histórico existente.
             response.notes = str(form.get(f"notes_{item.id}") or "").strip() or None
         if not has_response:
             raise ValueError("Preencha ao menos um preço antes de enviar a cotação.")
