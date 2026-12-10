@@ -17,7 +17,8 @@
 {% else %}<div class="alert">O prazo desta cotação encerrou. Os valores estão bloqueados para edição.</div><div class="card table-wrap"><table><thead><tr><th>Produto</th><th>Preço enviado</th><th>Unidade</th><th>Fator</th></tr></thead><tbody>{% for item in quote.items %}{% set r = responses.get(item.id) %}<tr><td>{{ item.description }}</td><td>{% if r %}R$ {{ r.offered_price }}{% else %}—{% endif %}</td><td>{{ r.offered_unit if r else '—' }}</td><td>{{ r.base_units_per_offered_unit if r else '—' }}</td></tr>{% endfor %}</tbody></table></div>{% endif %}
 <style>
 #supplier-pricing .price-preview{font-weight:700;min-width:180px;margin-bottom:8px}#supplier-pricing select{min-width:125px}#supplier-pricing .basis{margin-bottom:6px}
-@media(max-width:760px){#supplier-pricing .supplier-table{min-width:0;display:block}#supplier-pricing thead{display:none}#supplier-pricing tbody{display:grid;gap:12px}#supplier-pricing .pricing-row{display:grid;border:1px solid #cbd5e1;border-radius:10px;padding:10px;gap:5px}#supplier-pricing td{display:grid;gap:4px;padding:5px;border:0}#supplier-pricing td::before{content:attr(data-label);font-size:12px;font-weight:700;color:#64748b}#supplier-pricing input:not([type=checkbox]),#supplier-pricing select{min-width:0;width:100%}}
+@media(max-width:760px) {
+#supplier-pricing .supplier-table{min-width:0;display:block}#supplier-pricing thead{display:none}#supplier-pricing tbody{display:grid;gap:12px}#supplier-pricing .pricing-row{display:grid;border:1px solid #cbd5e1;border-radius:10px;padding:10px;gap:5px}#supplier-pricing td{display:grid;gap:4px;padding:5px;border:0}#supplier-pricing td::before{content:attr(data-label);font-size:12px;font-weight:700;color:#64748b}#supplier-pricing input:not([type=checkbox]),#supplier-pricing select{min-width:0;width:100%}}
 </style>
 <script src="/static/supplier_pricing.js?v=733" defer></script>
 {% endblock %}

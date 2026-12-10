@@ -9,20 +9,19 @@
 <label>Data e hora limite<input type="datetime-local" name="deadline" value="{{ quote.deadline.strftime('%Y-%m-%dT%H:%M') }}" required></label>
 {% if locked and not can_append %}<div class="info">Cotação encerrada ou com pedidos: somente nome e prazo podem ser alterados.</div>{% else %}{% if locked %}<div class="info">Já existem propostas. Somente novos produtos podem ser acrescentados; preços e quantidades existentes serão preservados. Os fornecedores voltarão ao status pendente quando houver novos itens.</div><input type="hidden" name="append_only" value="1">{% endif %}
 <input type="hidden" name="edit_structure" value="1">
-<fieldset><legend>Produtos já incluídos</legend><div class="table-wrap"><table><thead><tr><th>Manter</th><th>Produto</th><th>Quantidade</th></tr></thead><tbody>{% for i in quote.items %}<tr data-existing-code="{{ i.code }}" data-existing-unit="{{ i.base_unit }}"><td><input type="checkbox" name="keep_{{ i.id }}" value="1" checked {% if locked %}disabled{% endif %} aria-label="Manter {{ i.description }}"></td><td>{{ i.code }} — {{ i.description }} ({{ i.base_unit }})</td><td><input name="qty_{{ i.id }}" value="{{ i.requested_qty }}" {% if locked %}readonly{% endif %} inputmode="decimal" aria-label="Quantidade de {{ i.description }}"></td></tr>{% endfor %}</tbody></table></div>{% if not locked %}<small>Desmarque um produto para removê-lo ao salvar.</small>{% endif %}</fieldset>
-<label>Importar mais produtos (Excel/CSV)<input type="file" name="product_file" accept=".xlsx,.csv"><small>Colunas: Código, Produto, Quantidade, Unidade. Produtos existentes terão a quantidade atualizada somente se ainda não houver propostas.</small></label><fieldset><legend>Produtos do cadastro de baixas</legend>
+<div class="info"><strong>Rascunho da edição</strong><p id="draft-status" role="status" aria-live="polite">Preparando salvamento automático...</p><div class="action-row"><button type="button" id="draft-save">Salvar rascunho</button><button type="button" id="draft-discard">Descartar rascunho</button></div></div><input type="hidden" name="draft_token" id="draft-token" value="">
+<fieldset><legend>Produtos já incluídos</legend><div class="table-wrap"><table><thead><tr><th>Manter</th><th>Produto</th><th>Quantidade</th></tr></thead><tbody>{% for i in quote.items %}<tr data-existing-code="{{ i.code }}" data-existing-unit="{{ i.base_unit }}" data-existing-description="{{ i.description }}"><td><input type="checkbox" name="keep_{{ i.id }}" value="1" checked {% if locked %}disabled{% endif %} aria-label="Manter {{ i.description }}"></td><td>{{ i.code }} — {{ i.description }} ({{ i.base_unit }})</td><td><input name="qty_{{ i.id }}" value="{{ i.requested_qty }}" {% if locked %}readonly{% endif %} inputmode="decimal" aria-label="Quantidade de {{ i.description }}"></td></tr>{% endfor %}</tbody></table></div>{% if not locked %}<small>Desmarque um produto para removê-lo ao salvar.</small>{% endif %}</fieldset>
+<label>Importar mais produtos (Excel/CSV)<input type="file" name="product_file" accept=".xlsx,.csv"><small>Colunas: Código, Produto, Quantidade, Unidade. Produtos existentes terão a quantidade atualizada somente se ainda não houver propostas.</small></label><button type="button" id="draft-remove-file">Remover planilha</button><fieldset><legend>Produtos do cadastro de baixas</legend>
 <div class="loss-scan-row"><input id="product-search" placeholder="Código ou nome do produto" autocomplete="off" maxlength="255"><button type="button" id="search-button">Buscar</button><button type="button" id="open-camera" class="primary">Câmera</button></div>
 <button type="button" id="manual-open">+ Produto manual</button>
 <dialog id="manual-dialog"><h2>Adicionar produto manual</h2>
-<label>Código de barras (opcional)<input id="manual-code" maxlength="80"></label>
+<p class="info">Código interno automático (MAN). Produto exclusivo desta cotação, sem cadastrar no banco de produtos.</p>
 <label>Descrição<input id="manual-description" maxlength="255"></label>
 <label>Unidade<select id="manual-unit"><option>UN</option><option>KG</option><option>LT</option><option>CX</option><option>PCT</option><option>FD</option><option>MT</option></select></label>
 <label>Quantidade<input id="manual-qty" inputmode="decimal" value="1"></label>
-<label class="check"><input type="checkbox" id="manual-remember"> Salvar também no cadastro geral</label>
-<label id="manual-cost-label" hidden>Custo unitário (R$)<input id="manual-cost" inputmode="decimal"></label>
 <p id="manual-status" role="status"></p><div class="action-row"><button type="button" id="manual-cancel">Cancelar</button><button type="button" id="manual-add" class="primary">Adicionar produto</button></div></dialog>
 <p id="lookup-status" role="status" aria-live="polite">Leia um código ou busque pelo nome.</p><div id="quote-results" class="stack"></div>
-<input type="hidden" name="catalog_items" id="catalog-items" value="[]">
+<input type="hidden" name="catalog_items" id="catalog-items" value="{{ draft_catalog or '[]' }}">
 <div class="table-wrap"><table><thead><tr><th>Produto</th><th>Quantidade</th><th></th></tr></thead><tbody id="quote-selected"></tbody></table></div>
 <small>Novos produtos serão acrescentados aos existentes. Se já estiver na cotação, ajuste a quantidade do item existente.</small></fieldset>
 <fieldset><legend>Fornecedores</legend><div class="checks">{% for s in suppliers %}<label class="check"><input type="checkbox" name="suppliers" value="{{ s.id }}" {% if locked %}disabled{% endif %} {% if s.id in supplier_ids %}checked{% endif %}> <span>{{ s.company_name or s.name }} — {{ s.email }}</span></label>{% else %}<p>Cadastre fornecedores primeiro.</p>{% endfor %}</div></fieldset>
@@ -40,5 +39,5 @@
   <input type="file" id="camera-file" accept="image/*" capture="environment" hidden>
   <p class="muted camera-instructions">Se a câmera não abrir, permita o acesso nas configurações do navegador ou use uma foto nítida do código.</p>
 </dialog>
-<script src="/static/quote_catalog.js?v=738" defer></script><script src="/static/barcode_camera.js?v=736" defer></script>
+<script src="/static/quote_catalog.js?v=739" defer></script><script src="/static/barcode_camera.js?v=736" defer></script>
 {% endif %}{% endblock %}

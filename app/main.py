@@ -511,31 +511,25 @@ def quote_quantity(value):
 
 
 def quote_manual_product(db, entry):
-    code = str(entry.get("code") or "").strip()
+    # Produtos manuais pertencem apenas à cotação; nunca ao cadastro geral.
     description = str(entry.get("description") or "").strip()
     unit = str(entry.get("unit") or "").strip().upper()
-    if len(code) > 80 or not description or len(description) > 255 or not unit or len(unit) > 40 or any(c.isspace() for c in code):
-        raise ValueError("Confira código, descrição e unidade do produto manual.")
-    if code:
-        matches, more = product_lookup(db, code, "code")
-        if more or any(normalize_product_search(m["description"]) != normalize_product_search(description) or m["unit"].upper() != unit for m in matches):
-            raise ValueError(f"Código {code} já identifica outro produto. Confira o cadastro.")
-        catalog = [m for m in matches if m.get("catalog_barcode")]
-        if len(catalog) > 1:
-            raise ValueError(f"Código {code} ambíguo no cadastro.")
-        if catalog:
-            return db.get(CatalogProduct, catalog[0]["catalog_barcode"])
-    if entry.get("remember") is True:
-        if not code or not code.strip("0") or str(entry.get("cost") or "").strip() == "":
-            raise ValueError("Para salvar no cadastro geral, informe código de barras e custo unitário.")
-        cost = parse_decimal(entry.get("cost"))
-        if not cost.is_finite() or cost < 0 or cost >= Decimal("10000000000") or cost != cost.quantize(Decimal("0.0001")):
-            raise ValueError("Custo unitário inválido.")
-        product = CatalogProduct(barcode=code, code=code, description=description, unit=unit, unit_cost=cost)
-        db.add(product); db.flush()
-        return product
+    if not description or len(description) > 255 or not unit or len(unit) > 40:
+        raise ValueError("Confira descrição e unidade do produto manual.")
     from types import SimpleNamespace
-    return SimpleNamespace(code=code, barcode=code, source_barcode=None, description=description, unit=unit)
+    return SimpleNamespace(code="", barcode="", source_barcode=None, description=description, unit=unit)
+
+
+def quote_manual_code(db, quote_id, reserved):
+    # Namespace da própria cotação, sem sequência compartilhada ou migração.
+    # O ID da cotação é gerado pelo banco; a edição já bloqueia a linha da cotação.
+    n = 1
+    while True:
+        code = f"MAN-{quote_id}-{n:04d}"
+        if code not in reserved and not any(product_lookup(db, code, "code")) and not db.get(CatalogProduct, code):
+            reserved.add(code)
+            return code
+        n += 1
 
 
 def quote_selected_product(db, entry):
@@ -583,7 +577,7 @@ def create_quote(
                     raise ValueError("Produto já está na planilha.")
                 seen.add(key)
                 if product.code or product.barcode: file_codes.add(product.code or product.barcode)
-                rows.append({"codigo": product.code or product.barcode, "produto": product.description, "quantidade": qty, "unidade": product.unit})
+                rows.append({"codigo": product.code or product.barcode, "produto": product.description, "quantidade": qty, "unidade": product.unit, "_manual": entry.get("manual") is True})
         except (ValueError, InvalidOperation, TypeError) as exc:
             raise ValueError(str(exc) or "Confira os produtos selecionados, evite duplicar itens da planilha e use quantidades positivas com até 4 casas decimais.")
         if not rows:
@@ -597,9 +591,12 @@ def create_quote(
             supplier = db.get(User, sid)
             if supplier and supplier.role == "supplier":
                 db.add(QuoteSupplier(quote_id=quote.id, supplier_id=sid))
+        reserved = {str(pick(row, "codigo", "código", "cod", "sku") or "").strip() for row in rows}
         imported = 0
         for row in rows:
             code = pick(row, "codigo", "código", "cod", "sku") or ""
+            if row.get("_manual") is True:
+                code = quote_manual_code(db, quote.id, reserved)
             description = pick(row, "produto", "descricao", "descrição", "item")
             qty = pick(row, "quantidade", "qtd", "qtde")
             unit = pick(row, "unidade", "un", "und")
@@ -640,10 +637,10 @@ def quote_can_append(db, quote):
     return now_local() <= quote.deadline and db.scalar(select(PurchaseOrder.id).where(PurchaseOrder.quote_id == quote.id).limit(1)) is None
 
 
-def quote_edit_context(db, request, user, quote, error=None):
+def quote_edit_context(db, request, user, quote, error=None, draft_catalog="[]"):
     ids = db.scalars(select(QuoteSupplier.supplier_id).where(QuoteSupplier.quote_id == quote.id)).all()
     suppliers = db.scalars(select(User).where(User.role == "supplier", (User.active == True) | User.id.in_(ids)).order_by(User.company_name)).all()
-    return templates.TemplateResponse(request, "admin_quote_edit.html", {"user": user, "quote": quote, "suppliers": suppliers, "supplier_ids": ids, "locked": quote_edit_locked(db, quote), "can_append": quote_can_append(db, quote), "error": error}, status_code=400 if error else 200)
+    return templates.TemplateResponse(request, "admin_quote_edit.html", {"user": user, "quote": quote, "suppliers": suppliers, "supplier_ids": ids, "locked": quote_edit_locked(db, quote), "can_append": quote_can_append(db, quote), "error": error, "draft_catalog": draft_catalog}, status_code=400 if error else 200)
 
 
 @app.get("/admin/cotacoes/{quote_id}/editar", response_class=HTMLResponse)
@@ -683,11 +680,24 @@ async def edit_quote_save(quote_id: int, request: Request, db: Session = Depends
             if not isinstance(selected, list) or len(selected) > 2000:
                 raise ValueError("Seleção inválida.")
             additions = []
+            upload = form.get("product_file")
+            imported_rows = []
+            if upload and getattr(upload, "filename", ""):
+                try:
+                    imported_rows = read_product_rows(upload)
+                except Exception as exc:
+                    raise ValueError("Não foi possível ler a planilha. Use o modelo XLSX ou CSV.") from exc
+            reserved = {i.code for i in existing} | {str(pick(row, "codigo", "código", "cod", "sku") or "").strip() for row in imported_rows}
+            # Reserve também códigos de produtos do cadastro que ainda serão incluídos.
+            for entry in selected:
+                if isinstance(entry, dict) and entry.get("manual") is not True:
+                    p = quote_selected_product(db, entry)
+                    reserved.update((p.code, p.barcode))
             for entry in selected:
                 if not isinstance(entry, dict) or not isinstance(entry.get("key"), str):
                     raise ValueError("Produto inválido.")
                 product = quote_selected_product(db, entry)
-                code = product.code or product.barcode
+                code = quote_manual_code(db, quote.id, reserved) if entry.get("manual") is True else product.code or product.barcode
                 extra_qty = quantity(entry.get("qty"))
                 product_codes = {code, product.barcode}
                 if product.source_barcode and product.source_barcode.strip("0"):
@@ -699,16 +709,13 @@ async def edit_quote_save(quote_id: int, request: Request, db: Session = Depends
                     item = matches[0]
                     if item.base_unit.strip().upper() != product.unit.strip().upper():
                         raise ValueError(f"Produto {code} tem unidade diferente do cadastro. Ajuste a quantidade diretamente na lista.")
+                    if normalize_product_search(item.description) != normalize_product_search(product.description):
+                        raise ValueError(f"Código {code} já identifica outro produto nesta cotação. Use inclusão manual para o novo produto.")
                     if not append_only or item in additions:
                         item.requested_qty = quantity(item.requested_qty + extra_qty)
                 else:
                     additions.append(QuoteItem(quote_id=quote.id, code=code, description=product.description, requested_qty=extra_qty, base_unit=product.unit))
-            upload = form.get("product_file")
-            if upload and getattr(upload, "filename", ""):
-                try:
-                    imported_rows = read_product_rows(upload)
-                except Exception as exc:
-                    raise ValueError("Não foi possível ler a planilha. Use o modelo XLSX ou CSV.") from exc
+            if imported_rows:
                 seen_file = set()
                 for row in imported_rows:
                     code = str(pick(row, "codigo", "código", "cod", "sku") or "").strip()
@@ -757,10 +764,12 @@ async def edit_quote_save(quote_id: int, request: Request, db: Session = Depends
         quote.title = title
         quote.deadline = deadline
         db.commit()
-        return RedirectResponse(f"/admin/cotacoes/{quote.id}?editado=1", 303)
+        token = str(form.get("draft_token", ""))
+        token = token if re.fullmatch(r"[a-zA-Z0-9-]{1,80}", token) else ""
+        return RedirectResponse(f"/admin/cotacoes/{quote.id}?editado=1" + (f"&rascunho_editado={token}" if token else ""), 303)
     except (ValueError, InvalidOperation, TypeError, IntegrityError) as exc:
         db.rollback()
-        return quote_edit_context(db, request, user, quote, "Conflito no cadastro; confira os produtos e tente novamente." if isinstance(exc, IntegrityError) else str(exc))
+        return quote_edit_context(db, request, user, quote, "Conflito no cadastro; confira os produtos e tente novamente." if isinstance(exc, IntegrityError) else str(exc), draft_catalog=str(form.get("catalog_items", "[]")))
 
 
 def quote_whatsapp_url(base_url, quote, supplier):

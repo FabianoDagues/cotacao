@@ -14,12 +14,10 @@
 <div class="loss-scan-row"><input id="product-search" placeholder="Código ou nome do produto" autocomplete="off" maxlength="255"><button type="button" id="search-button">Buscar</button><button type="button" id="open-camera" class="primary">Câmera</button></div>
 <button type="button" id="manual-open">+ Produto manual</button>
 <dialog id="manual-dialog"><h2>Adicionar produto manual</h2>
-<label>Código de barras (opcional)<input id="manual-code" maxlength="80"></label>
+<p class="info">Código interno automático (MAN). Produto exclusivo desta cotação, sem cadastrar no banco de produtos.</p>
 <label>Descrição<input id="manual-description" maxlength="255"></label>
 <label>Unidade<select id="manual-unit"><option>UN</option><option>KG</option><option>LT</option><option>CX</option><option>PCT</option><option>FD</option><option>MT</option></select></label>
 <label>Quantidade<input id="manual-qty" inputmode="decimal" value="1"></label>
-<label class="check"><input type="checkbox" id="manual-remember"> Salvar também no cadastro geral</label>
-<label id="manual-cost-label" hidden>Custo unitário (R$)<input id="manual-cost" inputmode="decimal"></label>
 <p id="manual-status" role="status"></p><div class="action-row"><button type="button" id="manual-cancel">Cancelar</button><button type="button" id="manual-add" class="primary">Adicionar produto</button></div></dialog>
 <p id="lookup-status" role="status" aria-live="polite">Leia um código ou busque pelo nome.</p><div id="quote-results" class="stack"></div>
 <input type="hidden" name="catalog_items" id="catalog-items" value="{{ draft_catalog or '[]' }}">
@@ -40,5 +38,5 @@
   <input type="file" id="camera-file" accept="image/*" capture="environment" hidden>
   <p class="muted camera-instructions">Se a câmera não abrir, permita o acesso nas configurações do navegador ou use uma foto nítida do código.</p>
 </dialog>
-<script src="/static/quote_catalog.js?v=738" defer></script><script src="/static/barcode_camera.js?v=736" defer></script>
+<script src="/static/quote_catalog.js?v=739" defer></script><script src="/static/barcode_camera.js?v=736" defer></script>
 {% endblock %}

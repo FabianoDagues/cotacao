@@ -10,7 +10,7 @@
 {% if user and user.active %}
 {% set path = request.url.path %}
 <aside class="app-sidebar" id="app-sidebar" aria-label="Menu principal">
-  <div class="sidebar-brand"><span class="brand-mark">SC</span><div><strong>Sistema de Cotação</strong><small>Mercado Sanenge</small><small>Versão V7.38</small></div></div>
+  <div class="sidebar-brand"><span class="brand-mark">SC</span><div><strong>Sistema de Cotação</strong><small>Mercado Sanenge</small><small>Versão V7.40</small></div></div>
   <nav class="sidebar-nav">
     {% macro item(href, label, glyph, active=false) %}<a href="{{ href }}" class="sidebar-link{% if active %} current{% endif %}" {% if active %}aria-current="page"{% endif %}><span aria-hidden="true" class="sidebar-glyph">{{ glyph }}</span><span>{{ label }}</span></a>{% endmacro %}
     {% if user.role == 'admin' %}
