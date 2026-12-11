@@ -18,6 +18,8 @@
   <a class="button" href="/admin/cotacoes/{{ quote.id }}/excel">Exportar Excel</a>
 </div>
 
+{% if request.query_params.get('excel_ok') %}<div class="success">Proposta importada: {{ request.query_params.get('excel_ok') }} preço(s) gravado(s).</div>{% endif %}
+{% if request.query_params.get('excel_erro') %}<div class="warning">{{ request.query_params.get('excel_erro') }} Nenhum lançamento gravado.</div>{% endif %}
 {% if supplier_added %}<div class="success">Fornecedor acrescentado à cotação. Ele já poderá visualizar esta cotação ao entrar no sistema.</div>{% endif %}
 {% if supplier_already_added %}<div class="info">Esse fornecedor já participa desta cotação.</div>{% endif %}
 
@@ -52,7 +54,7 @@
 
   <div class="table-wrap participant-table-wrap">
     <table>
-      <thead><tr><th>Fornecedor</th><th>E-mail</th><th>Status da cotação</th><th>Último envio</th><th>Fechamento</th><th>WhatsApp</th></tr></thead>
+      <thead><tr><th>Fornecedor</th><th>E-mail</th><th>Status da cotação</th><th>Último envio</th><th>Fechamento</th><th>WhatsApp</th><th>Excel individual</th></tr></thead>
       <tbody>
       {% for row in participants %}
         <tr>
@@ -62,9 +64,11 @@
           <td>{% if row.submitted_at %}{{ row.submitted_at.strftime('%d/%m/%Y %H:%M') }}{% else %}—{% endif %}</td>
           <td><a class="button compact" href="/admin/cotacoes/{{ quote.id }}/pedidos/{{ row.supplier.id }}">Fechamento / pedido</a></td>
           <td>{% if now <= quote.deadline and row.supplier.active %}<a class="button compact" href="{{ row.whatsapp_url }}" target="_blank" rel="noopener noreferrer">Avisar via WhatsApp</a>{% else %}—{% endif %}</td>
+          <td><a class="button compact" href="/admin/cotacoes/{{ quote.id }}/fornecedores/{{ row.supplier.id }}/excel">Exportar Excel</a>
+          {% if now <= quote.deadline and row.supplier.active %}<form method="post" enctype="multipart/form-data" action="/admin/cotacoes/{{ quote.id }}/fornecedores/{{ row.supplier.id }}/excel"><input type="file" name="arquivo" accept=".xlsx" required aria-label="Planilha do fornecedor"><button type="submit">Importar preços</button></form>{% endif %}</td>
         </tr>
       {% else %}
-        <tr><td colspan="6">Nenhum fornecedor vinculado.</td></tr>
+        <tr><td colspan="7">Nenhum fornecedor vinculado.</td></tr>
       {% endfor %}
       </tbody>
     </table>

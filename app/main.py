@@ -939,6 +939,62 @@ def export_quote_excel(quote_id: int, request: Request, db: Session = Depends(ge
 
 
 
+def supplier_excel_context(db, quote_id, supplier_id, lock=False):
+    stmt = select(Quote).where(Quote.id == quote_id)
+    if lock:
+        stmt = stmt.with_for_update()
+    quote = db.scalar(stmt)
+    link = db.scalar(select(QuoteSupplier).where(QuoteSupplier.quote_id == quote_id, QuoteSupplier.supplier_id == supplier_id))
+    supplier = db.get(User, supplier_id)
+    if not quote or not link or not supplier or supplier.role != "supplier":
+        raise HTTPException(404, "Fornecedor não vinculado à cotação.")
+    return quote, link, supplier
+
+
+@app.get("/admin/cotacoes/{quote_id}/fornecedores/{supplier_id}/excel")
+def export_supplier_excel(quote_id: int, supplier_id: int, request: Request, db: Session = Depends(get_db)):
+    require_role(request, db, "admin")
+    from .supplier_excel import export_supplier
+    quote, link, supplier = supplier_excel_context(db, quote_id, supplier_id)
+    responses = {r.quote_item_id: r for r in db.scalars(select(QuoteResponse).join(QuoteItem).where(QuoteItem.quote_id == quote_id, QuoteResponse.supplier_id == supplier_id))}
+    output = export_supplier(quote, supplier, responses)
+    return StreamingResponse(output, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f'attachment; filename="cotacao_{quote_id}_fornecedor_{supplier_id}.xlsx"'})
+
+
+@app.post("/admin/cotacoes/{quote_id}/fornecedores/{supplier_id}/excel")
+async def import_supplier_excel(quote_id: int, supplier_id: int, request: Request, arquivo: UploadFile = File(...), db: Session = Depends(get_db)):
+    require_role(request, db, "admin")
+    from .supplier_excel import read_supplier
+    target = f"/admin/cotacoes/{quote_id}"
+    try:
+        raw = await arquivo.read(5 * 1024 * 1024 + 1)
+        if len(raw) > 5 * 1024 * 1024 or not (arquivo.filename or "").lower().endswith(".xlsx"):
+            raise ValueError("Selecione um arquivo XLSX de até 5 MB.")
+        quote, link, supplier = supplier_excel_context(db, quote_id, supplier_id, lock=True)
+        if not supplier.active or not quote_can_append(db, quote):
+            raise ValueError("Cotação encerrada, com pedidos ou fornecedor inativo. Importação bloqueada.")
+        rows = read_supplier(raw, quote, supplier_id, parse_decimal)
+        for item_id, unit, factor, price, notes in rows:
+            response = db.scalar(select(QuoteResponse).where(QuoteResponse.quote_item_id == item_id, QuoteResponse.supplier_id == supplier_id))
+            if not response:
+                response = QuoteResponse(quote_item_id=item_id, supplier_id=supplier_id)
+                db.add(response)
+            response.offered_unit = unit
+            response.base_units_per_offered_unit = factor
+            response.offered_price = price
+            response.notes = notes
+        link.submitted_at = now_local()
+        db.commit()
+        return RedirectResponse(target + "?" + urlencode({"excel_ok": len(rows)}), 303)
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        msg = str(exc) if isinstance(exc, ValueError) else "Arquivo inválido ou não foi possível gravar a proposta. Nenhum preço foi alterado."
+        return RedirectResponse(target + "?" + urlencode({"excel_erro": msg[:500]}), 303)
+
+
 def build_supplier_order_rows(db: Session, quote: Quote, supplier_id: int, order: Optional[PurchaseOrder]):
     """Monta as linhas do fechamento. Por padrão seleciona o menor preço de cada item."""
     existing_by_item = {item.quote_item_id: item for item in (order.items if order else [])}
