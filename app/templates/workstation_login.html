@@ -7,7 +7,7 @@
   {% if expired %}<div class="info">Posto bloqueado automaticamente. Entre novamente.</div>{% endif %}
   {% if error %}<div class="alert" role="alert">{{ error }}</div>{% endif %}
   <form method="post" action="/posto" class="stack" autocomplete="off">
-    <label>Senha pessoal<input name="password" type="password" maxlength="256" autofocus required autocomplete="off" style="font-size:1.4rem;min-height:52px"></label>
+    <label>Senha pessoal<input name="password" type="password" minlength="4" maxlength="8" inputmode="numeric" pattern="[0-9]{4,8}" title="Use de 4 a 8 números." autofocus required autocomplete="off" style="font-size:1.4rem;min-height:52px"></label>
     <button type="submit" class="primary" style="min-height:48px">Entrar</button>
   </form>
   <p class="muted">O sistema identifica o colaborador pela senha. Após salvar uma baixa, o posto volta ao login em 1 minuto, salvo se outra baixa for registrada. Antes da primeira baixa, bloqueio após 1 minuto sem atividade.</p>

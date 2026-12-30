@@ -28,7 +28,7 @@ from openpyxl import load_workbook, Workbook
 from .quote_pricing import validate_quote_price
 from .db import Base, engine, get_db, SessionLocal
 from .models import User, PasswordResetToken, Quote, QuoteSupplier, QuoteItem, QuoteResponse, PurchaseOrder, PurchaseOrderItem, ProductWriteOff, ProductBarcode, Department, CatalogProduct
-from .security import hash_password, verify_password
+from .security import hash_password, verify_password, valid_employee_password
 from .finance import router as finance_router, seed_finance_defaults
 from .closing import router as closing_router, start_worker, stop_worker, group_options
 from .catalog_pdf import import_product_pdf
@@ -1221,11 +1221,11 @@ def supplier_change_password_submit(
             {"user": user, "first_access": first_access, "error": "As duas senhas novas não são iguais."},
             status_code=400,
         )
-    if len(password) < 8:
+    if (user.role == "employee" and not valid_employee_password(password)) or (user.role != "employee" and len(password) < 8):
         return templates.TemplateResponse(
             request,
             "change_password.html",
-            {"user": user, "first_access": first_access, "error": "A nova senha deve ter pelo menos 8 caracteres."},
+            {"user": user, "first_access": first_access, "error": "A senha pessoal deve conter de 4 a 8 dígitos numéricos." if user.role == "employee" else "A nova senha deve ter pelo menos 8 caracteres."},
             status_code=400,
         )
     if verify_password(password, user.password_hash):
@@ -1236,8 +1236,8 @@ def supplier_change_password_submit(
             status_code=400,
         )
 
-    if user.role == "employee" and (len(password) > 256 or ws.password_in_use(db, password, user.id)):
-        return templates.TemplateResponse(request, "change_password.html", {"user": user, "first_access": first_access, "error": "Escolha uma senha pessoal diferente das utilizadas por outros colaboradores (até 256 caracteres)."}, status_code=400)
+    if user.role == "employee" and ws.password_in_use(db, password, user.id):
+        return templates.TemplateResponse(request, "change_password.html", {"user": user, "first_access": first_access, "error": "Escolha uma senha pessoal diferente das utilizadas por outros colaboradores."}, status_code=400)
     user.password_hash = hash_password(password)
     user.must_change_password = False
     db.commit()
@@ -1736,7 +1736,7 @@ def user_save(request: Request, name: str=Form(...), cpf: str=Form(''), departme
         except ValueError as exc: return error(str(exc))
         other=db.scalar(select(User).where(User.cpf==cpf))
         if other and (not row or other.id!=row.id): return error('CPF já cadastrado.')
-        if password and not 8<=len(password)<=256: return error('Senha pessoal deve ter de 8 a 256 caracteres.')
+        if password and not valid_employee_password(password): return error('A senha pessoal deve conter de 4 a 8 dígitos numéricos.')
         if password and ws.password_in_use(db, password, row.id if row else None): return error('Escolha uma senha diferente das utilizadas por outros colaboradores.')
         if not row:
             if not password: return error('Informe uma senha pessoal.')
@@ -2005,7 +2005,7 @@ def workstation_login(request: Request, password: str = Form(...), db: Session =
     if not ws.SCAN_SLOTS.acquire(blocking=False):
         return error('Acesso ocupado. Tente novamente.', 429)
     try:
-        matches = [u for u in db.scalars(select(User).where(User.role == 'employee', User.active.is_(True))) if 8 <= len(password) <= 256 and verify_password(password, u.password_hash)]
+        matches = [u for u in db.scalars(select(User).where(User.role == 'employee', User.active.is_(True))) if valid_employee_password(password) and verify_password(password, u.password_hash)]
         if len(matches) != 1:
             terminal.failed_attempts += 1
             if terminal.failed_attempts >= 5:

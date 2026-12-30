@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import os
+import re
 
 ITERATIONS = 600_000
 
@@ -21,3 +22,8 @@ def verify_password(password: str, encoded: str) -> bool:
         return hmac.compare_digest(actual, expected)
     except Exception:
         return False
+
+
+def valid_employee_password(password: str) -> bool:
+    """Senha pessoal da baixa: 4 a 8 dígitos ASCII, preservando zeros iniciais."""
+    return re.fullmatch(r"[0-9]{4,8}", password) is not None
